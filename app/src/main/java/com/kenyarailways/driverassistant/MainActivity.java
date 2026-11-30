@@ -37,7 +37,7 @@ public class MainActivity extends Activity implements LocationListener {
     // A small dead-band reduces false gradient changes caused by GPS altitude noise.
     private static final double GRADE_DEADBAND_PERCENT = 0.5;
 
-    private EditText soNumber, locomotiveNumber;
+    private EditText soNumber.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
     private TextView speedView, statusView, locationView, nextStationView, gpsView, journeyView, gradientView;
     private Button startButton, stopButton, voiceButton;
     private LocationManager locationManager;
