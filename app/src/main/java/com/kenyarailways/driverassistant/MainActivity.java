@@ -37,8 +37,11 @@ import java.util.Locale;
 public class MainActivity extends Activity implements LocationListener {
 
     private static final int LOCATION_PERMISSION_REQUEST = 41;
+
     private static final float STATION_RADIUS_METRES = 250f;
     private static final float ENDPOINT_DETECTION_METRES = 5000f;
+    private static final float MAX_DIRECTION_ACCURACY = 1500f;
+    private static final float MAX_ARRIVAL_ACCURACY = 60f;
     private static final float GRADIENT_WINDOW_METRES = 500f;
     private static final double GRADE_DEADBAND_PERCENT = 0.5;
 
@@ -106,10 +109,12 @@ public class MainActivity extends Activity implements LocationListener {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         prefs = getSharedPreferences("driver_journey", MODE_PRIVATE);
-        locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        locationManager =
+            (LocationManager) getSystemService(LOCATION_SERVICE);
 
         try {
-            toneGenerator = new ToneGenerator(AudioManager.STREAM_ALARM, 85);
+            toneGenerator =
+                new ToneGenerator(AudioManager.STREAM_ALARM, 85);
         } catch (Exception ignored) {
             toneGenerator = null;
         }
@@ -132,7 +137,6 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private void buildScreen() {
-
         ScrollView scroll = new ScrollView(this);
 
         LinearLayout page = new LinearLayout(this);
@@ -149,7 +153,7 @@ public class MainActivity extends Activity implements LocationListener {
         page.addView(title);
 
         routeView = new TextView(this);
-        routeView.setText("DIRECTION: WAITING FOR GPS");
+        routeView.setText("DIRECTION: WAITING FOR LOCATION");
         routeView.setTextColor(Color.rgb(30, 80, 130));
         routeView.setTextSize(18);
         routeView.setGravity(Gravity.CENTER);
@@ -178,14 +182,14 @@ public class MainActivity extends Activity implements LocationListener {
         speedView.setPadding(0, 24, 0, 4);
         page.addView(speedView);
 
-        statusView = addInfo(page, "GPS NOT STARTED");
+        statusView = addInfo(page, "LOCATION NOT STARTED");
 
         restrictionView = addInfo(
             page, "Current section speed restriction: NOT SET"
         );
 
         gradientView = new TextView(this);
-        gradientView.setText("TRACK GRADIENT: WAITING FOR GPS");
+        gradientView.setText("TRACK GRADIENT: WAITING FOR LOCATION");
         gradientView.setTextSize(20);
         gradientView.setGravity(Gravity.CENTER);
         gradientView.setTextColor(Color.DKGRAY);
@@ -193,8 +197,8 @@ public class MainActivity extends Activity implements LocationListener {
         gradientView.setPadding(12, 20, 12, 20);
         page.addView(gradientView);
 
-        locationView = addInfo(page, "GPS position: waiting");
-        gpsView = addInfo(page, "GPS accuracy: --");
+        locationView = addInfo(page, "Position: waiting");
+        gpsView = addInfo(page, "Location accuracy: --");
         journeyView = addInfo(page, "Journey: not started");
         nextStationView = addInfo(page, "Next station: waiting for direction");
 
@@ -203,7 +207,7 @@ public class MainActivity extends Activity implements LocationListener {
         page.addView(startButton);
 
         stopButton = new Button(this);
-        stopButton.setText("STOP GPS TRACKING");
+        stopButton.setText("STOP LOCATION TRACKING");
         stopButton.setEnabled(false);
         page.addView(stopButton);
 
@@ -282,7 +286,22 @@ public class MainActivity extends Activity implements LocationListener {
         return view;
     }
 
-    // Direction-specific restriction key for a physical track section.
+    private boolean hasFinePermission() {
+        return checkSelfPermission(
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasCoarsePermission() {
+        return checkSelfPermission(
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAnyLocationPermission() {
+        return hasFinePermission() || hasCoarsePermission();
+    }
+
     private String restrictionKey(Station a, Station b) {
         String direction = a.routeIndex < b.routeIndex
             ? "NRO_EQA" : "EQA_NRO";
@@ -305,14 +324,10 @@ public class MainActivity extends Activity implements LocationListener {
             Station a = ROUTE[i];
             Station b = ROUTE[i + 1];
 
-            labels.add(
-                sectionName(a, b) + " (NRO → EQA)"
-            );
+            labels.add(sectionName(a, b) + " (NRO → EQA)");
             keys.add(restrictionKey(a, b));
 
-            labels.add(
-                sectionName(b, a) + " (EQA → NRO)"
-            );
+            labels.add(sectionName(b, a) + " (EQA → NRO)");
             keys.add(restrictionKey(b, a));
         }
 
@@ -320,10 +335,8 @@ public class MainActivity extends Activity implements LocationListener {
 
         new AlertDialog.Builder(this)
             .setTitle("Choose section and direction")
-            .setItems(items, (dialog, which) -> {
-                String key = keys.get(which);
-                editRestriction(key, items[which]);
-            })
+            .setItems(items, (dialog, which) ->
+                editRestriction(keys.get(which), items[which]))
             .setNegativeButton("CLOSE", null)
             .show();
     }
@@ -336,16 +349,11 @@ public class MainActivity extends Activity implements LocationListener {
             InputType.TYPE_NUMBER_FLAG_DECIMAL
         );
         input.setHint("Engineering speed restriction (km/h)");
-
-        String oldValue = prefs.getString(key, "");
-        input.setText(oldValue);
+        input.setText(prefs.getString(key, ""));
 
         new AlertDialog.Builder(this)
             .setTitle("Speed restriction: " + section)
-            .setMessage(
-                "Enter the authorised restriction in km/h. " +
-                "Leave empty only if clearing the existing value."
-            )
+            .setMessage("Enter the authorised restriction in km/h.")
             .setView(input)
             .setPositiveButton("SAVE", (dialog, which) -> {
                 String value = input.getText().toString().trim();
@@ -354,41 +362,26 @@ public class MainActivity extends Activity implements LocationListener {
                     double limit = Double.parseDouble(value);
 
                     if (limit <= 0 || limit > 300) {
-                        Toast.makeText(
-                            this,
+                        Toast.makeText(this,
                             "Enter a valid positive speed",
-                            Toast.LENGTH_LONG
-                        ).show();
+                            Toast.LENGTH_LONG).show();
                         return;
                     }
 
                     prefs.edit().putString(key, value).apply();
-
-                    Toast.makeText(
-                        this,
-                        "Restriction saved: " + value + " km/h",
-                        Toast.LENGTH_LONG
-                    ).show();
-
                     updateRestrictionDisplay();
 
+                    Toast.makeText(this, "Restriction saved",
+                        Toast.LENGTH_SHORT).show();
+
                 } catch (NumberFormatException e) {
-                    Toast.makeText(
-                        this,
-                        "Enter a valid numerical speed",
-                        Toast.LENGTH_LONG
-                    ).show();
+                    Toast.makeText(this, "Enter a valid numerical speed",
+                        Toast.LENGTH_LONG).show();
                 }
             })
             .setNeutralButton("CLEAR", (dialog, which) -> {
                 prefs.edit().remove(key).apply();
                 updateRestrictionDisplay();
-
-                Toast.makeText(
-                    this,
-                    "Restriction cleared",
-                    Toast.LENGTH_SHORT
-                ).show();
             })
             .setNegativeButton("CANCEL", null)
             .show();
@@ -398,7 +391,186 @@ public class MainActivity extends Activity implements LocationListener {
         return activeRoute.get(index);
     }
 
+    private void beginJourney() {
+        trainSo = soNumber.getText().toString().trim();
+        locomotive = locomotiveNumber.getText().toString().trim();
+
+        if (trainSo.isEmpty() || locomotive.isEmpty()) {
+            Toast.makeText(this,
+                "Enter train/SO number and locomotive number first",
+                Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        prefs.edit()
+            .putString("so", trainSo)
+            .putString("loco", locomotive)
+            .apply();
+
+        if (!hasAnyLocationPermission()) {
+            requestPermissions(
+                new String[] {
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                },
+                LOCATION_PERMISSION_REQUEST
+            );
+            return;
+        }
+
+        startGpsUpdates();
+    }
+
+    private void startGpsUpdates() {
+        if (!hasAnyLocationPermission()) {
+            statusView.setText("LOCATION PERMISSION REQUIRED");
+            return;
+        }
+
+        try {
+            locationManager.removeUpdates(this);
+        } catch (Exception ignored) {
+        }
+
+        boolean gpsEnabled = false;
+        boolean networkEnabled = false;
+
+        try {
+            gpsEnabled = locationManager.isProviderEnabled(
+                LocationManager.GPS_PROVIDER
+            );
+        } catch (Exception ignored) {
+        }
+
+        try {
+            networkEnabled = locationManager.isProviderEnabled(
+                LocationManager.NETWORK_PROVIDER
+            );
+        } catch (Exception ignored) {
+        }
+
+        if (!gpsEnabled && !networkEnabled) {
+            statusView.setText("TURN ON PHONE LOCATION");
+            statusView.setTextColor(Color.RED);
+
+            Toast.makeText(this,
+                "Switch on Location in phone settings",
+                Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        tracking = true;
+        directionChosen = false;
+        reverseDirection = false;
+        overspeedActive = false;
+        nextStationIndex = 1;
+        lastGradientClass = "UNKNOWN";
+
+        activeRoute.clear();
+        gradientSamples.clear();
+
+        startButton.setEnabled(false);
+        stopButton.setEnabled(true);
+
+        statusView.setText("SEARCHING FOR LOCATION...");
+        statusView.setTextColor(Color.rgb(30, 90, 150));
+
+        routeView.setText("DETECTING JOURNEY DIRECTION...");
+        journeyView.setText(
+            "Journey active: " + trainSo + " | " + locomotive
+        );
+
+        locationView.setText("Position: waiting for first location");
+        gpsView.setText("Provider: waiting");
+
+        gradientView.setText("TRACK GRADIENT: COLLECTING LOCATION");
+        gradientView.setBackgroundColor(Color.LTGRAY);
+
+        nextStationView.setText("Waiting for direction detection");
+
+        updateRestrictionDisplay();
+
+        boolean requested = false;
+
+        // GPS_PROVIDER requires precise location permission.
+        if (gpsEnabled && hasFinePermission()) {
+            try {
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    2000L,
+                    0f,
+                    this,
+                    Looper.getMainLooper()
+                );
+                requested = true;
+            } catch (SecurityException | IllegalArgumentException e) {
+                // Continue and try network provider.
+            }
+        }
+
+        // NETWORK_PROVIDER can work with approximate location permission.
+        if (networkEnabled && hasAnyLocationPermission()) {
+            try {
+                locationManager.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    3000L,
+                    0f,
+                    this,
+                    Looper.getMainLooper()
+                );
+                requested = true;
+            } catch (SecurityException | IllegalArgumentException e) {
+                // Provider may not be available on this device.
+            }
+        }
+
+        if (!requested) {
+            tracking = false;
+            startButton.setEnabled(true);
+            stopButton.setEnabled(false);
+
+            statusView.setText("NO LOCATION PROVIDER AVAILABLE");
+            statusView.setTextColor(Color.RED);
+            return;
+        }
+
+        Toast.makeText(this,
+            "Location tracking started. Waiting for location fix.",
+            Toast.LENGTH_LONG).show();
+    }
+
+    private void stopTracking() {
+        tracking = false;
+
+        if (locationManager != null) {
+            try {
+                locationManager.removeUpdates(this);
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (startButton != null) startButton.setEnabled(true);
+        if (stopButton != null) stopButton.setEnabled(false);
+
+        if (statusView != null) {
+            statusView.setText("LOCATION TRACKING STOPPED");
+            statusView.setTextColor(Color.DKGRAY);
+        }
+
+        if (journeyView != null) {
+            journeyView.setText(
+                "Journey stopped: " + trainSo + " | " + locomotive
+            );
+        }
+    }
+
     private void determineDirection(Location location) {
+        if (location.hasAccuracy()
+                && location.getAccuracy() > MAX_DIRECTION_ACCURACY) {
+            statusView.setText("LOCATION TOO INACCURATE FOR DIRECTION");
+            return;
+        }
+
         float[] fromNro = new float[1];
         float[] fromEqa = new float[1];
 
@@ -413,11 +585,19 @@ public class MainActivity extends Activity implements LocationListener {
             ROUTE[ROUTE.length - 1].lon, fromEqa
         );
 
-        // Require the initial GPS fix to be close to a route endpoint.
-        if (Math.min(fromNro[0], fromEqa[0])
-                > ENDPOINT_DETECTION_METRES) {
+        float nearest = Math.min(fromNro[0], fromEqa[0]);
+
+        if (nearest > ENDPOINT_DETECTION_METRES) {
             statusView.setText("WAITING NEAR NRO OR EQA TO DETECT DIRECTION");
             statusView.setTextColor(Color.rgb(180, 100, 0));
+            return;
+        }
+
+        float accuracy = location.hasAccuracy()
+            ? location.getAccuracy() : 1000f;
+
+        if (Math.abs(fromNro[0] - fromEqa[0]) < accuracy * 2f) {
+            statusView.setText("WAITING FOR A CLEARER LOCATION FIX");
             return;
         }
 
@@ -448,133 +628,75 @@ public class MainActivity extends Activity implements LocationListener {
             locomotive + " | " + direction
         );
 
-        announce(
-            reverseDirection
-                ? "Direction Equator to Nakuru"
-                : "Direction Nakuru to Equator"
-        );
+        announce(reverseDirection
+            ? "Direction Equator to Nakuru"
+            : "Direction Nakuru to Equator");
 
         updateStationDisplay();
         updateRestrictionDisplay();
     }
 
-    private void beginJourney() {
-        trainSo = soNumber.getText().toString().trim();
-        locomotive = locomotiveNumber.getText().toString().trim();
+    @Override
+    public void onLocationChanged(Location location) {
+        if (!tracking || location == null) return;
 
-        if (trainSo.isEmpty() || locomotive.isEmpty()) {
-            Toast.makeText(
-                this,
-                "Enter train/SO number and locomotive number first",
-                Toast.LENGTH_LONG
-            ).show();
-            return;
+        double accuracy = location.hasAccuracy()
+            ? location.getAccuracy() : -1;
+
+        locationView.setText(String.format(
+            Locale.getDefault(),
+            "Position: %.6f, %.6f",
+            location.getLatitude(), location.getLongitude()
+        ));
+
+        gpsView.setText(accuracy >= 0
+            ? String.format(Locale.getDefault(),
+                "Provider: %s | Accuracy: ±%.0f m",
+                location.getProvider(), accuracy)
+            : "Provider: " + location.getProvider()
+                + " | Accuracy: unknown");
+
+        if (!directionChosen) {
+            determineDirection(location);
+            if (!directionChosen) return;
         }
 
-        prefs.edit()
-            .putString("so", trainSo)
-            .putString("loco", locomotive)
-            .apply();
+        double speedKmh = location.hasSpeed()
+            ? location.getSpeed() * 3.6 : 0.0;
 
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                new String[] {
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                },
-                LOCATION_PERMISSION_REQUEST
-            );
-            return;
-        }
+        double limit = getCurrentRestriction();
 
-        startGpsUpdates();
-    }
+        boolean overspeed = location.hasSpeed()
+            && limit > 0 && speedKmh > limit;
 
-    private void startGpsUpdates() {
-        try {
-            if (!locationManager.isProviderEnabled(
-                    LocationManager.GPS_PROVIDER)) {
-                Toast.makeText(
-                    this,
-                    "Please switch on phone Location/GPS",
-                    Toast.LENGTH_LONG
-                ).show();
-                return;
+        speedView.setText(String.format(
+            Locale.getDefault(), "%.1f km/h", speedKmh
+        ));
+
+        if (overspeed) {
+            speedView.setTextColor(Color.RED);
+            statusView.setText("ABOVE ENTERED SPEED RESTRICTION");
+            statusView.setTextColor(Color.RED);
+
+            if (!overspeedActive && toneGenerator != null) {
+                try {
+                    toneGenerator.startTone(
+                        ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 700
+                    );
+                } catch (Exception ignored) {
+                }
             }
-
-            tracking = true;
-            directionChosen = false;
-            reverseDirection = false;
-            overspeedActive = false;
-            nextStationIndex = 1;
-            lastGradientClass = "UNKNOWN";
-
-            activeRoute.clear();
-            gradientSamples.clear();
-
-            startButton.setEnabled(false);
-            stopButton.setEnabled(true);
-
-            statusView.setText("GPS SEARCHING...");
-            statusView.setTextColor(Color.rgb(30, 90, 150));
-
-            routeView.setText("DETECTING JOURNEY DIRECTION...");
-            journeyView.setText(
-                "Journey active: " + trainSo + " | " + locomotive
-            );
-
-            gradientView.setText("TRACK GRADIENT: COLLECTING GPS");
-            gradientView.setBackgroundColor(Color.LTGRAY);
-
-            nextStationView.setText("Waiting for direction detection");
-
-            updateRestrictionDisplay();
-
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER,
-                2000L,
-                0f,
-                this,
-                Looper.getMainLooper()
-            );
-
-            Toast.makeText(
-                this,
-                "Journey started. Waiting for GPS fix.",
-                Toast.LENGTH_LONG
-            ).show();
-
-        } catch (SecurityException e) {
-            Toast.makeText(
-                this, "Location permission is required", Toast.LENGTH_LONG
-            ).show();
-        }
-    }
-
-    private void stopTracking() {
-        tracking = false;
-
-        if (locationManager != null) {
-            try {
-                locationManager.removeUpdates(this);
-            } catch (SecurityException ignored) {
-            }
+        } else {
+            speedView.setTextColor(Color.rgb(20, 125, 65));
+            statusView.setText("LOCATION TRACKING ACTIVE");
+            statusView.setTextColor(Color.rgb(20, 125, 65));
         }
 
-        if (startButton != null) startButton.setEnabled(true);
-        if (stopButton != null) stopButton.setEnabled(false);
+        overspeedActive = overspeed;
 
-        if (statusView != null) {
-            statusView.setText("GPS STOPPED");
-            statusView.setTextColor(Color.DKGRAY);
-        }
-
-        if (journeyView != null) {
-            journeyView.setText(
-                "Journey stopped: " + trainSo + " | " + locomotive
-            );
-        }
+        updateRestrictionDisplay();
+        updateGradient(location);
+        checkStationArrival(location);
     }
 
     private Station currentSectionStart() {
@@ -599,10 +721,10 @@ public class MainActivity extends Activity implements LocationListener {
 
         if (a == null || b == null) return -1;
 
-        String value = prefs.getString(restrictionKey(a, b), "");
-
         try {
-            double limit = Double.parseDouble(value);
+            double limit = Double.parseDouble(
+                prefs.getString(restrictionKey(a, b), "")
+            );
             return limit > 0 ? limit : -1;
         } catch (Exception e) {
             return -1;
@@ -647,7 +769,6 @@ public class MainActivity extends Activity implements LocationListener {
 
         if (nextStationIndex < activeRoute.size()) {
             Station next = stationAt(nextStationIndex);
-
             nextStationView.setText(
                 "Next station: " + next.name + " (" + next.code + ")"
             );
@@ -656,80 +777,10 @@ public class MainActivity extends Activity implements LocationListener {
         }
     }
 
-    @Override
-    public void onLocationChanged(Location location) {
-        if (!tracking) return;
-
-        if (!directionChosen) {
-            if (location.hasAccuracy() && location.getAccuracy() > 60f) {
-                statusView.setText("GPS FIX TOO INACCURATE");
-                return;
-            }
-
-            determineDirection(location);
-
-            if (!directionChosen) return;
-        }
-
-        double speedKmh = location.hasSpeed()
-            ? location.getSpeed() * 3.6 : 0.0;
-
-        double limit = getCurrentRestriction();
-
-        boolean overspeed = location.hasSpeed()
-            && limit > 0 && speedKmh > limit;
-
-        speedView.setText(
-            String.format(Locale.getDefault(), "%.1f km/h", speedKmh)
-        );
-
-        if (overspeed) {
-            speedView.setTextColor(Color.RED);
-            statusView.setText("SPEED ALERT: ABOVE ENTERED RESTRICTION");
-            statusView.setTextColor(Color.RED);
-
-            if (!overspeedActive && toneGenerator != null) {
-                try {
-                    toneGenerator.startTone(
-                        ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 700
-                    );
-                } catch (Exception ignored) {
-                }
-            }
-        } else {
-            speedView.setTextColor(Color.rgb(20, 125, 65));
-            statusView.setText("GPS TRACKING ACTIVE");
-            statusView.setTextColor(Color.rgb(20, 125, 65));
-        }
-
-        overspeedActive = overspeed;
-
-        updateRestrictionDisplay();
-
-        locationView.setText(
-            String.format(
-                Locale.getDefault(),
-                "GPS position: %.6f, %.6f",
-                location.getLatitude(), location.getLongitude()
-            )
-        );
-
-        gpsView.setText(
-            String.format(
-                Locale.getDefault(),
-                "GPS accuracy: ±%.0f m",
-                location.hasAccuracy() ? location.getAccuracy() : 0f
-            )
-        );
-
-        updateGradient(location);
-        checkStationArrival(location);
-    }
-
     private void updateGradient(Location current) {
         if (!current.hasAltitude()) return;
 
-        if (current.hasAccuracy() && current.getAccuracy() > 35f) {
+        if (!current.hasAccuracy() || current.getAccuracy() > 35f) {
             return;
         }
 
@@ -756,7 +807,6 @@ public class MainActivity extends Activity implements LocationListener {
         if (gradientSamples.size() < 2) return;
 
         Location old = gradientSamples.get(0);
-
         float[] distance = new float[1];
 
         Location.distanceBetween(
@@ -781,13 +831,11 @@ public class MainActivity extends Activity implements LocationListener {
             spoken = "Uphill gradient";
             foreground = Color.rgb(120, 65, 0);
             background = Color.rgb(255, 210, 120);
-
         } else if (grade < -GRADE_DEADBAND_PERCENT) {
             category = "DOWNHILL";
             spoken = "Downhill gradient";
             foreground = Color.WHITE;
             background = Color.rgb(35, 95, 180);
-
         } else {
             category = "LEVEL";
             spoken = "Track is nearly level";
@@ -795,24 +843,18 @@ public class MainActivity extends Activity implements LocationListener {
             background = Color.rgb(35, 135, 75);
         }
 
-        gradientView.setText(
-            String.format(
-                Locale.getDefault(),
-                "TRACK: %s | EST. GRADIENT: %.2f%%",
-                category, grade
-            )
-        );
+        gradientView.setText(String.format(
+            Locale.getDefault(),
+            "TRACK: %s | EST. GRADIENT: %.2f%%",
+            category, grade
+        ));
 
         gradientView.setTextColor(foreground);
         gradientView.setBackgroundColor(background);
 
         if (!category.equals(lastGradientClass)) {
-            if (lastGradientClass.equals("UNKNOWN")) {
-                announce(spoken);
-            } else {
-                announce("Gradient change. " + spoken);
-            }
-
+            announce(lastGradientClass.equals("UNKNOWN")
+                ? spoken : "Gradient change. " + spoken);
             lastGradientClass = category;
         }
     }
@@ -832,12 +874,12 @@ public class MainActivity extends Activity implements LocationListener {
         if (!directionChosen) return;
         if (nextStationIndex >= activeRoute.size()) return;
 
-        if (current.hasAccuracy() && current.getAccuracy() > 60f) {
+        if (!current.hasAccuracy()
+                || current.getAccuracy() > MAX_ARRIVAL_ACCURACY) {
             return;
         }
 
         Station station = stationAt(nextStationIndex);
-
         float[] result = new float[1];
 
         Location.distanceBetween(
@@ -845,19 +887,16 @@ public class MainActivity extends Activity implements LocationListener {
             station.lat, station.lon, result
         );
 
-        nextStationView.setText(
-            String.format(
-                Locale.getDefault(),
-                "Next station: %s (%s) — %.0f m away",
-                station.name, station.code, result[0]
-            )
-        );
+        nextStationView.setText(String.format(
+            Locale.getDefault(),
+            "Next station: %s (%s) — %.0f m away",
+            station.name, station.code, result[0]
+        ));
 
         if (result[0] <= STATION_RADIUS_METRES) {
             nextStationIndex++;
 
             long gpsTime = current.getTime();
-
             if (gpsTime <= 0) {
                 gpsTime = System.currentTimeMillis();
             }
@@ -866,14 +905,15 @@ public class MainActivity extends Activity implements LocationListener {
                 "dd/MM/yyyy HH:mm:ss", Locale.getDefault()
             ).format(new Date(gpsTime));
 
-            saveArrivalRecord(station, time, gpsTime,
-                current.getLatitude(), current.getLongitude());
+            saveArrivalRecord(
+                station, time, gpsTime,
+                current.getLatitude(), current.getLongitude()
+            );
 
             updateStationDisplay();
             updateRestrictionDisplay();
 
             announce("Station detected. " + station.name);
-
             showArrivalConfirmation(station, time);
         }
     }
@@ -884,10 +924,10 @@ public class MainActivity extends Activity implements LocationListener {
             long timestamp,
             double latitude,
             double longitude) {
-
         try {
-            String old = prefs.getString("arrival_history", "[]");
-            JSONArray records = new JSONArray(old);
+            JSONArray records = new JSONArray(
+                prefs.getString("arrival_history", "[]")
+            );
 
             JSONObject record = new JSONObject();
             record.put("train", trainSo);
@@ -898,8 +938,9 @@ public class MainActivity extends Activity implements LocationListener {
             record.put("timestamp", timestamp);
             record.put("latitude", latitude);
             record.put("longitude", longitude);
-            record.put("direction", reverseDirection
-                ? "EQA to NRO" : "NRO to EQA");
+            record.put("direction",
+                reverseDirection ? "EQA to NRO" : "NRO to EQA"
+            );
 
             records.put(record);
 
@@ -908,11 +949,9 @@ public class MainActivity extends Activity implements LocationListener {
                 .apply();
 
         } catch (Exception e) {
-            Toast.makeText(
-                this,
+            Toast.makeText(this,
                 "Unable to save arrival record",
-                Toast.LENGTH_LONG
-            ).show();
+                Toast.LENGTH_LONG).show();
         }
     }
 
@@ -1005,11 +1044,9 @@ public class MainActivity extends Activity implements LocationListener {
                 .show();
 
         } catch (Exception e) {
-            Toast.makeText(
-                this,
+            Toast.makeText(this,
                 "Unable to read arrival history",
-                Toast.LENGTH_LONG
-            ).show();
+                Toast.LENGTH_LONG).show();
         }
     }
 
@@ -1024,28 +1061,27 @@ public class MainActivity extends Activity implements LocationListener {
         );
 
         if (requestCode == LOCATION_PERMISSION_REQUEST) {
-            if (grantResults.length > 0 &&
-                    grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (hasAnyLocationPermission()) {
                 startGpsUpdates();
             } else {
-                Toast.makeText(
-                    this,
-                    "Allow precise location to track the route",
-                    Toast.LENGTH_LONG
-                ).show();
+                Toast.makeText(this,
+                    "Allow location access to track the route",
+                    Toast.LENGTH_LONG).show();
             }
         }
     }
 
     @Override
     public void onProviderEnabled(String provider) {
+        if (statusView != null && tracking) {
+            statusView.setText("LOCATION PROVIDER ENABLED: " + provider);
+        }
     }
 
     @Override
     public void onProviderDisabled(String provider) {
-        if (LocationManager.GPS_PROVIDER.equals(provider)
-                && statusView != null) {
-            statusView.setText("GPS DISABLED");
+        if (statusView != null && tracking) {
+            statusView.setText("LOCATION PROVIDER DISABLED: " + provider);
             statusView.setTextColor(Color.RED);
         }
     }
@@ -1053,6 +1089,7 @@ public class MainActivity extends Activity implements LocationListener {
     @Override
     public void onStatusChanged(
             String provider, int status, Bundle extras) {
+        // Required for older Android versions.
     }
 
     @Override
