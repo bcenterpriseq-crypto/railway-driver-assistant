@@ -1,13 +1,3 @@
-plugins { id 'com.android.application' }
-
-android {
-    namespace 'com.kenyarailways.driverassistant'
-    compileSdk 35
-    defaultConfig {
-        applicationId 'com.kenyarailways.driverassistant'
-        minSdk 23
-        targetSdk 35
-        versionCode 3
-        versionName '3.0'
-    }
+plugins {
+    id 'com.android.application' version '8.6.1' apply false
 }
