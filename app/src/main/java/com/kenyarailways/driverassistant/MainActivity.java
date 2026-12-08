@@ -1,4 +1,3 @@
-
 package com.kenyarailways.driverassistant;
 
 import android.Manifest;
@@ -10,6 +9,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.location.Location;
@@ -30,7 +30,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.Locale;
 
@@ -71,6 +70,10 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private RationTracker ration;
 
+    // SQLite database
+    private JourneyDatabaseHelper database;
+    private long activeJourneyId = -1;
+
     private TextView locoView, trainView, directionView, speedView;
     private TextView restrictionView, nextView, distanceView;
     private TextView averageView, dutyView, statusView, gpsView;
@@ -82,8 +85,6 @@ public class MainActivity extends Activity {
     private int originIndex = -1;
     private int destinationIndex = -1;
 
-    // active contains only the stations between the detected origin
-    // and the manually selected destination.
     private Station[] active;
     private int nextIndex = 1;
 
@@ -98,11 +99,9 @@ public class MainActivity extends Activity {
     private double movingSeconds = 0;
     private long dutyStart = 0;
 
-    // Automatic origin detection
     private int originCandidateIndex = -1;
     private int originCandidateCount = 0;
 
-    // Station detection
     private int candidateIndex = -1;
     private long candidateEntryTime = 0;
     private long lowSpeedStart = 0;
@@ -110,6 +109,7 @@ public class MainActivity extends Activity {
     private float closestDistanceM = Float.MAX_VALUE;
     private boolean stoppedAtCandidate = false;
     private long stationArrivalTime = 0;
+    private long pendingArrivalEventId = -1;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -146,6 +146,10 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         ration = new RationTracker(prefs);
 
+        // Open the local SQLite database and recover any active journey.
+        database = new JourneyDatabaseHelper(this);
+        activeJourneyId = database.getActiveJourneyId();
+
         loadSavedDetails();
         loadRoute();
         restorePendingStation();
@@ -155,7 +159,8 @@ public class MainActivity extends Activity {
         tracking = prefs.getBoolean("tracking", false);
 
         statusView.setText(
-            tracking ? "STATUS: TRACKING ACTIVE" : "STATUS: NOT TRACKING"
+            tracking ? "STATUS: TRACKING SAVED — CHECK GPS SERVICE"
+                     : "STATUS: NOT TRACKING"
         );
 
         IntentFilter filter =
@@ -423,9 +428,20 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
             .setTitle("SELECT FINAL DESTINATION")
             .setItems(names, (dialog, which) -> {
-                destinationIndex = which;
+                // Do not silently abandon an active database journey.
+                if (activeJourneyId > 0) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("ACTIVE JOURNEY")
+                        .setMessage(
+                            "There is an active journey in the database. " +
+                            "Finish that journey before setting up another one."
+                        )
+                        .setPositiveButton("OK", null)
+                        .show();
+                    return;
+                }
 
-                // A new setup requires a fresh GPS origin detection.
+                destinationIndex = which;
                 originIndex = -1;
                 active = null;
                 nextIndex = 1;
@@ -723,7 +739,6 @@ public class MainActivity extends Activity {
             )
         );
 
-        // Do not assume NRO or ELD. Find the actual origin first.
         if (originIndex < 0) {
             detectOrigin(lat, lon, speed);
             return;
@@ -741,7 +756,6 @@ public class MainActivity extends Activity {
             )
         );
 
-        // Only compare with a numeric restriction entered by the user.
         try {
             String number = speedRestriction.replaceAll("[^0-9.]", "");
             float limit = Float.parseFloat(number);
@@ -816,7 +830,6 @@ public class MainActivity extends Activity {
             )
         );
 
-        // Require repeated reliable GPS readings before accepting the origin.
         if (originCandidateCount >= 3) {
             activateDetectedOrigin(nearestIndex);
         }
@@ -829,7 +842,6 @@ public class MainActivity extends Activity {
         reverse = destinationIndex < originIndex;
 
         int count = Math.abs(destinationIndex - originIndex) + 1;
-
         active = new Station[count];
 
         for (int i = 0; i < count; i++) {
@@ -841,7 +853,6 @@ public class MainActivity extends Activity {
         }
 
         nextIndex = 1;
-
         resetDetectionState();
 
         prefs.edit()
@@ -852,6 +863,21 @@ public class MainActivity extends Activity {
 
         originCandidateIndex = -1;
         originCandidateCount = 0;
+
+        // Create a new database journey only if one is not already active.
+        if (activeJourneyId <= 0) {
+            activeJourneyId = database.startJourney(
+                trainNo,
+                soNo,
+                locoNo,
+                route[originIndex].name,
+                route[originIndex].code,
+                route[destinationIndex].name,
+                route[destinationIndex].code,
+                directionText(),
+                System.currentTimeMillis()
+            );
+        }
 
         addStationEvent(
             "JOURNEY START",
@@ -879,7 +905,6 @@ public class MainActivity extends Activity {
 
     private float distanceTo(Station station, double lat, double lon) {
         float[] result = new float[1];
-
         Location.distanceBetween(
             lat,
             lon,
@@ -887,7 +912,6 @@ public class MainActivity extends Activity {
             station.lon,
             result
         );
-
         return result[0];
     }
 
@@ -904,310 +928,196 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Station station = active[nextIndex];
+        Station target = active[nextIndex];
+        float distance = distanceTo(target, lat, lon);
 
-        float metres = distanceTo(station, lat, lon);
-        double km = metres / 1000.0;
+        updateDistanceDisplay(distance);
 
         nextView.setText(
-            "NEXT STATION: " +
-            station.name +
-            " (" + station.code + ")"
+            "NEXT STATION: " + target.name + " (" + target.code + ")"
         );
+
+        // If a stop has already been confirmed, wait for a confirmed departure.
+        if (stoppedAtCandidate && candidateIndex == nextIndex) {
+            if (distance > EXIT_RADIUS_M && speed >= 8.0f) {
+                if (movingStart == 0) movingStart = time;
+
+                if (time - movingStart >= DEPARTURE_CONFIRM_MS) {
+                    completeStationDeparture(target, time, lat, lon);
+                }
+            } else {
+                movingStart = 0;
+            }
+            return;
+        }
+
+        // Entering the station's detection area starts a candidate observation.
+        if (distance <= ARRIVAL_RADIUS_M) {
+            if (candidateIndex != nextIndex) {
+                candidateIndex = nextIndex;
+                candidateEntryTime = time;
+                closestDistanceM = distance;
+                lowSpeedStart = 0;
+                movingStart = 0;
+            }
+
+            if (distance < closestDistanceM) {
+                closestDistanceM = distance;
+            }
+
+            if (speed <= 8.0f) {
+                if (lowSpeedStart == 0) lowSpeedStart = time;
+
+                if (time - lowSpeedStart >= STOP_CONFIRM_MS) {
+                    confirmStationArrival(target, time, lat, lon);
+                    return;
+                }
+            } else {
+                lowSpeedStart = 0;
+            }
+
+            statusView.setText(
+                speed <= 8.0f
+                    ? "STATUS: VERIFYING STOP AT " + target.code
+                    : "STATUS: PASSING " + target.code
+            );
+            return;
+        }
+
+        // A candidate that is passed without a confirmed stop is logged as passage.
+        if (candidateIndex == nextIndex && !stoppedAtCandidate) {
+            if (distance > EXIT_RADIUS_M) {
+                if (speed >= 8.0f) {
+                    if (movingStart == 0) movingStart = time;
+
+                    if (time - movingStart >= DEPARTURE_CONFIRM_MS) {
+                        recordStationPassage(target, time, lat, lon);
+                    }
+                } else {
+                    movingStart = 0;
+                }
+            }
+            return;
+        }
+
+        // Do not create a candidate while the train is still far from the station.
+        statusView.setText("STATUS: GPS TRACKING ACTIVE");
+    }
+
+    private void updateDistanceDisplay(float distanceMetres) {
+        double km = distanceMetres / 1000.0;
 
         distanceView.setText(
             String.format(Locale.getDefault(), "%.1f km", km)
         );
 
         if (km > 5.0) {
-            distanceView.setTextColor(Color.rgb(0, 145, 0));
+            distanceView.setTextColor(Color.rgb(0, 150, 65));
         } else if (km > 1.0) {
-            distanceView.setTextColor(Color.rgb(210, 145, 0));
+            distanceView.setTextColor(Color.rgb(190, 135, 0));
         } else {
             distanceView.setTextColor(Color.RED);
         }
-
-        if (candidateIndex == -1 &&
-            metres <= ARRIVAL_RADIUS_M) {
-
-            candidateIndex = nextIndex;
-            candidateEntryTime = time;
-            closestDistanceM = metres;
-            lowSpeedStart = 0;
-            movingStart = 0;
-            stoppedAtCandidate = false;
-
-            persistPendingStation();
-        }
-
-        if (candidateIndex == -1) return;
-
-        station = active[candidateIndex];
-        metres = distanceTo(station, lat, lon);
-
-        if (metres < closestDistanceM) {
-            closestDistanceM = metres;
-        }
-
-        if (metres <= ARRIVAL_RADIUS_M && speed <= 2.0f) {
-            if (lowSpeedStart == 0) {
-                lowSpeedStart = time;
-            }
-
-            if (!stoppedAtCandidate &&
-                time - lowSpeedStart >= STOP_CONFIRM_MS) {
-
-                markStationArrival(
-                    station,
-                    lowSpeedStart,
-                    lat,
-                    lon
-                );
-            }
-
-        } else if (!stoppedAtCandidate) {
-            lowSpeedStart = 0;
-        }
-
-        if (stoppedAtCandidate) {
-            if (speed >= 5.0f) {
-                if (movingStart == 0) {
-                    movingStart = time;
-                }
-
-                if (time - movingStart >= DEPARTURE_CONFIRM_MS) {
-                    markStationDeparture(station, movingStart);
-                }
-
-            } else {
-                movingStart = 0;
-            }
-
-        } else if (metres > EXIT_RADIUS_M &&
-                   time - candidateEntryTime > 5000) {
-
-            savePassage(station, candidateEntryTime, time);
-            completeCandidate();
-        }
-
-        persistPendingStation();
     }
 
-    private void markStationArrival(
+    private void confirmStationArrival(
         Station station,
-        long arrivalTime,
+        long time,
         double lat,
         double lon
     ) {
+        if (stoppedAtCandidate) return;
+
         stoppedAtCandidate = true;
-        stationArrivalTime = arrivalTime;
+        stationArrivalTime = time;
+        movingStart = 0;
 
-        savePendingState();
-
-        addStationEvent(
+        pendingArrivalEventId = addStationEvent(
             "STOP ARRIVAL",
             station,
-            arrivalTime,
+            time,
             0,
             "",
             lat,
             lon
         );
 
-        // No automatic dialog is displayed here.
-        // This avoids distracting the driver during operations.
+        savePendingStation();
+
+        String message = buildControlMessage(station, time);
+        prefs.edit().putString("latest_control_message", message).apply();
+
+        statusView.setText("STATUS: STOP RECORDED AT " + station.code);
+
+        showControlConfirmation(message);
+
+        toast("Stop recorded at " + station.name + ". Confirm control message when safe.");
     }
 
-    private void markStationDeparture(
-        Station station,
-        long departureTime
-    ) {
-        long wait = Math.max(
-            0,
-            departureTime - stationArrivalTime
-        );
-
-        try {
-            JSONArray events = new JSONArray(
-                prefs.getString("station_events", "[]")
-            );
-
-            for (int i = events.length() - 1; i >= 0; i--) {
-                JSONObject event = events.getJSONObject(i);
-
-                if ("STOP ARRIVAL".equals(event.optString("type")) &&
-                    station.code.equals(event.optString("stationCode")) &&
-                    event.optLong("departureTime", 0) == 0) {
-
-                    event.put("departureTime", departureTime);
-                    event.put("waitingMillis", wait);
-                    break;
-                }
-            }
-
-            prefs.edit()
-                .putString("station_events", events.toString())
-                .apply();
-
-        } catch (Exception e) {
-            toast("Could not update departure record.");
-        }
-
-        completeCandidate();
-    }
-
-    private void savePassage(
-        Station station,
-        long entry,
-        long exit
-    ) {
-        long detected =
-            entry + Math.max(0, (exit - entry) / 2);
-
-        addStationEvent(
-            "PASSAGE",
-            station,
-            detected,
-            0,
-            "Train passed without a confirmed stop",
-            0,
-            0
-        );
-    }
-
-    private void addStationEvent(
-        String type,
+    private void recordStationPassage(
         Station station,
         long time,
-        long departure,
-        String reason,
         double lat,
         double lon
     ) {
-        try {
-            JSONArray events = new JSONArray(
-                prefs.getString("station_events", "[]")
-            );
+        addStationEvent(
+            "STATION PASSAGE",
+            station,
+            time,
+            0,
+            "",
+            lat,
+            lon
+        );
 
-            JSONObject event = new JSONObject();
+        toast("Passage recorded: " + station.name);
 
-            event.put("type", type);
-            event.put("station", station.name);
-            event.put("stationCode", station.code);
-            event.put("time", time);
-            event.put("departureTime", departure);
-            event.put("reason", reason);
-            event.put("train", trainNo);
-            event.put("so", soNo);
-            event.put("loco", locoNo);
-            event.put("direction", directionText());
-            event.put("lat", lat);
-            event.put("lon", lon);
-
-            events.put(event);
-
-            prefs.edit()
-                .putString("station_events", events.toString())
-                .apply();
-
-        } catch (Exception e) {
-            toast("Could not save station event.");
-        }
+        advanceToNextStation();
     }
 
-    private void completeCandidate() {
-        nextIndex = candidateIndex + 1;
+    private void completeStationDeparture(
+        Station station,
+        long time,
+        double lat,
+        double lon
+    ) {
+        if (stationArrivalTime > 0 && activeJourneyId > 0) {
+            database.recordDeparture(
+                activeJourneyId,
+                station.code,
+                stationArrivalTime,
+                time
+            );
+        }
 
-        prefs.edit()
-            .putInt("next_index", nextIndex)
-            .apply();
+        addStationEvent(
+            "STATION DEPARTURE",
+            station,
+            time,
+            0,
+            "",
+            lat,
+            lon
+        );
 
-        candidateIndex = -1;
-        candidateEntryTime = 0;
-        lowSpeedStart = 0;
-        movingStart = 0;
-        closestDistanceM = Float.MAX_VALUE;
-        stoppedAtCandidate = false;
-        stationArrivalTime = 0;
+        toast("Departure recorded from " + station.name);
 
         clearPendingStation();
-        updateNextStation();
+        advanceToNextStation();
     }
 
-    private void updateNextStation() {
-        if (nextView == null) return;
+    private void advanceToNextStation() {
+        nextIndex++;
+        prefs.edit().putInt("next_index", nextIndex).apply();
 
-        if (originIndex < 0) {
-            nextView.setText("NEXT STATION: WAITING FOR GPS ORIGIN");
-            return;
+        resetDetectionState();
+        refreshDashboard();
+
+        if (active != null && nextIndex >= active.length) {
+            nextView.setText("ROUTE COMPLETED — CONFIRM JOURNEY FINISH IN MENU");
+            distanceView.setText("0.0 km");
+            statusView.setText("STATUS: FINAL DESTINATION REACHED");
         }
-
-        if (active == null || nextIndex >= active.length) {
-            nextView.setText("ROUTE COMPLETED");
-            return;
-        }
-
-        nextView.setText(
-            "NEXT STATION: " +
-            active[nextIndex].name +
-            " (" + active[nextIndex].code + ")"
-        );
-    }
-
-    // ---------------- SAVING PENDING STATION ----------------
-
-    private void persistPendingStation() {
-        prefs.edit()
-            .putInt("pending_candidate", candidateIndex)
-            .putLong("pending_entry", candidateEntryTime)
-            .putLong("pending_low", lowSpeedStart)
-            .putBoolean("pending_stopped", stoppedAtCandidate)
-            .putLong("pending_arrival", stationArrivalTime)
-            .putLong("pending_move", movingStart)
-            .putFloat("pending_closest", closestDistanceM)
-            .apply();
-    }
-
-    private void savePendingState() {
-        persistPendingStation();
-    }
-
-    private void restorePendingStation() {
-        candidateIndex = prefs.getInt("pending_candidate", -1);
-
-        if (active == null ||
-            candidateIndex < 0 ||
-            candidateIndex >= active.length) {
-
-            candidateIndex = -1;
-            return;
-        }
-
-        candidateEntryTime = prefs.getLong("pending_entry", 0);
-        lowSpeedStart = prefs.getLong("pending_low", 0);
-
-        stoppedAtCandidate =
-            prefs.getBoolean("pending_stopped", false);
-
-        stationArrivalTime =
-            prefs.getLong("pending_arrival", 0);
-
-        movingStart = prefs.getLong("pending_move", 0);
-
-        closestDistanceM =
-            prefs.getFloat("pending_closest", Float.MAX_VALUE);
-    }
-
-    private void clearPendingStation() {
-        prefs.edit()
-            .remove("pending_candidate")
-            .remove("pending_entry")
-            .remove("pending_low")
-            .remove("pending_stopped")
-            .remove("pending_arrival")
-            .remove("pending_move")
-            .remove("pending_closest")
-            .apply();
     }
 
     private void resetDetectionState() {
@@ -1215,222 +1125,272 @@ public class MainActivity extends Activity {
         candidateEntryTime = 0;
         lowSpeedStart = 0;
         movingStart = 0;
+        closestDistanceM = Float.MAX_VALUE;
         stoppedAtCandidate = false;
         stationArrivalTime = 0;
-        closestDistanceM = Float.MAX_VALUE;
-
-        clearPendingStation();
+        pendingArrivalEventId = -1;
     }
 
-    private String duration(long millis) {
-        long seconds = millis / 1000;
+    private void updateNextStation() {
+        if (nextView == null) return;
 
-        return String.format(
-            Locale.getDefault(),
-            "%02d hr %02d min %02d sec",
-            seconds / 3600,
-            (seconds / 60) % 60,
-            seconds % 60
+        if (originIndex < 0 || active == null) {
+            nextView.setText("NEXT STATION: Waiting for GPS origin");
+            return;
+        }
+
+        if (nextIndex >= active.length) {
+            nextView.setText("ROUTE COMPLETED");
+            distanceView.setText("0.0 km");
+            return;
+        }
+
+        Station station = active[nextIndex];
+        nextView.setText(
+            "NEXT STATION: " + station.name + " (" + station.code + ")"
         );
+
+        if (previousLocation != null) {
+            float distance = distanceTo(
+                station,
+                previousLocation.getLatitude(),
+                previousLocation.getLongitude()
+            );
+            updateDistanceDisplay(distance);
+        }
+    }
+
+    private long addStationEvent(
+        String eventType,
+        Station station,
+        long eventTime,
+        long departureTime,
+        String privateReason,
+        double latitude,
+        double longitude
+    ) {
+        if (activeJourneyId <= 0 || station == null) return -1;
+
+        long id = database.addStationEvent(
+            activeJourneyId,
+            eventType,
+            station.name,
+            station.code,
+            eventTime,
+            latitude,
+            longitude
+        );
+
+        // The database is the permanent local record. The note is saved separately.
+        if (id > 0 && privateReason != null && !privateReason.trim().isEmpty()) {
+            database.savePrivateReason(id, privateReason.trim());
+        }
+
+        return id;
+    }
+
+    // ---------------- PENDING STOP RESTORATION ----------------
+
+    private void savePendingStation() {
+        prefs.edit()
+            .putBoolean("pending_stop", stoppedAtCandidate)
+            .putInt("pending_station_index", candidateIndex)
+            .putLong("pending_arrival_time", stationArrivalTime)
+            .putLong("pending_arrival_event_id", pendingArrivalEventId)
+            .apply();
+    }
+
+    private void restorePendingStation() {
+        if (!prefs.getBoolean("pending_stop", false)) return;
+
+        int savedIndex = prefs.getInt("pending_station_index", -1);
+        long arrival = prefs.getLong("pending_arrival_time", 0);
+
+        if (active == null || savedIndex < 1 ||
+                savedIndex >= active.length || arrival <= 0) {
+            clearPendingStation();
+            return;
+        }
+
+        candidateIndex = savedIndex;
+        stationArrivalTime = arrival;
+        pendingArrivalEventId =
+            prefs.getLong("pending_arrival_event_id", -1);
+        stoppedAtCandidate = true;
+        nextIndex = savedIndex;
+
+        prefs.edit().putInt("next_index", nextIndex).apply();
+    }
+
+    private void clearPendingStation() {
+        prefs.edit()
+            .remove("pending_stop")
+            .remove("pending_station_index")
+            .remove("pending_arrival_time")
+            .remove("pending_arrival_event_id")
+            .apply();
+
+        stoppedAtCandidate = false;
+        stationArrivalTime = 0;
+        pendingArrivalEventId = -1;
     }
 
     // ---------------- CONTROL MESSAGE ----------------
 
-    // Only the five agreed lines are included.
-    // Private reasons and waiting durations are never included.
-    private String controlMessage(JSONObject event) {
-        String trainSo = event.optString("train", "");
-        String so = event.optString("so", "");
-
-        if (!so.isEmpty()) {
-            trainSo += "/" + so;
-        }
-
-        String station =
-            event.optString("station") +
-            " (" + event.optString("stationCode") + ")";
-
-        long time = event.optLong(
-            "time",
-            System.currentTimeMillis()
-        );
-
-        return "Train/SO: " + trainSo +
-            "\nLocomotive: " + event.optString("loco") +
-            "\nDirection: " + event.optString("direction") +
-            "\nStation: " + station +
+    private String buildControlMessage(Station station, long time) {
+        return "Train/SO: " + val(trainNo) +
+            "\nLocomotive: " + val(locoNo) +
+            "\nDirection: " + directionText() +
+            "\nStation: " + station.name + " (" + station.code + ")" +
             "\nGPS detection time: " + fmt(time);
     }
 
-    private void shareLatestControlMessage() {
-        try {
-            JSONArray events = new JSONArray(
-                prefs.getString("station_events", "[]")
-            );
-
-            JSONObject selected = null;
-
-            for (int i = events.length() - 1; i >= 0; i--) {
-                JSONObject event = events.getJSONObject(i);
-
-                if ("STOP ARRIVAL".equals(event.optString("type")) ||
-                    "PASSAGE".equals(event.optString("type"))) {
-
-                    selected = event;
-                    break;
-                }
-            }
-
-            if (selected == null) {
-                toast("No station event to share.");
-                return;
-            }
-
-            String message = controlMessage(selected);
-
-            new AlertDialog.Builder(this)
-                .setTitle("REVIEW CONTROL MESSAGE")
-                .setMessage(
-                    message +
-                    "\n\nNo private reason or waiting details will be sent."
-                )
-                .setPositiveButton(
-                    "CONFIRM & SHARE",
-                    (d, w) -> shareText(message, "Share with Control")
-                )
-                .setNegativeButton("CANCEL", null)
-                .show();
-
-        } catch (Exception e) {
-            toast("Could not prepare Control message.");
-        }
+    private void showControlConfirmation(String message) {
+        new AlertDialog.Builder(this)
+            .setTitle("CONFIRM CONTROL MESSAGE")
+            .setMessage(
+                message +
+                "\n\nReview this message. Share it only after confirming it is correct."
+            )
+            .setPositiveButton("CONFIRM & SHARE", (d, w) ->
+                shareText(message, "Control message")
+            )
+            .setNegativeButton("CANCEL", null)
+            .show();
     }
 
-    // ---------------- PRIVATE STOP NOTES ----------------
+    private void shareLatestControlMessage() {
+        String message = prefs.getString("latest_control_message", "");
+
+        if (message.trim().isEmpty()) {
+            toast("No control message has been recorded yet.");
+            return;
+        }
+
+        showControlConfirmation(message);
+    }
+
+    // ---------------- PRIVATE STOP NOTE ----------------
 
     private void addPrivateStopNote() {
-        try {
-            JSONArray events = new JSONArray(
-                prefs.getString("station_events", "[]")
-            );
-
-            JSONObject selected = null;
-
-            for (int i = events.length() - 1; i >= 0; i--) {
-                JSONObject event = events.getJSONObject(i);
-
-                if ("STOP ARRIVAL".equals(event.optString("type")) &&
-                    event.optString("reason", "").isEmpty()) {
-
-                    selected = event;
-                    break;
-                }
-            }
-
-            if (selected == null) {
-                toast("No stop record needs a private note.");
-                return;
-            }
-
-            final JSONObject target = selected;
-
-            EditText input = new EditText(this);
-            input.setHint("e.g. Waiting for crossing");
-
-            new AlertDialog.Builder(this)
-                .setTitle(
-                    "PRIVATE NOTE — " +
-                    target.optString("station")
-                )
-                .setMessage(
-                    "This note is stored locally on this phone. " +
-                    "It is not included in the Control message."
-                )
-                .setView(input)
-                .setPositiveButton("SAVE NOTE", (d, w) -> {
-                    try {
-                        target.put(
-                            "reason",
-                            input.getText().toString().trim()
-                        );
-
-                        prefs.edit()
-                            .putString("station_events", events.toString())
-                            .apply();
-
-                        toast("Private note saved.");
-
-                    } catch (Exception e) {
-                        toast("Could not save private note.");
-                    }
-                })
-                .setNegativeButton("CANCEL", null)
-                .show();
-
-        } catch (Exception e) {
-            toast("Could not open private notes.");
+        if (activeJourneyId <= 0) {
+            toast("There is no active journey.");
+            return;
         }
+
+        long eventId = database.getLatestUnnotedArrivalId(activeJourneyId);
+
+        if (eventId <= 0) {
+            toast("No stop arrival is waiting for a private note.");
+            return;
+        }
+
+        EditText input = new EditText(this);
+        input.setHint("Private reason for stopping or waiting");
+        input.setMinLines(2);
+
+        new AlertDialog.Builder(this)
+            .setTitle("PRIVATE STOP NOTE")
+            .setMessage("This note is stored locally and is not included in the control message.")
+            .setView(input)
+            .setPositiveButton("SAVE LOCALLY", (d, w) -> {
+                String note = input.getText().toString().trim();
+
+                if (note.isEmpty()) {
+                    toast("No note entered.");
+                    return;
+                }
+
+                if (database.savePrivateReason(eventId, note)) {
+                    toast("Private note saved on this phone.");
+                } else {
+                    toast("Could not save the private note.");
+                }
+            })
+            .setNegativeButton("CANCEL", null)
+            .show();
     }
 
     // ---------------- STATION HISTORY ----------------
 
     private void showStationHistory() {
-        StringBuilder output = new StringBuilder();
+        Cursor cursor = null;
+        StringBuilder report = new StringBuilder();
 
         try {
-            JSONArray events = new JSONArray(
-                prefs.getString("station_events", "[]")
-            );
-
-            for (int i = events.length() - 1; i >= 0; i--) {
-                JSONObject event = events.getJSONObject(i);
-
-                output.append(event.optString("type"))
-                    .append(": ")
-                    .append(event.optString("station"))
-                    .append(" (")
-                    .append(event.optString("stationCode"))
-                    .append(")\n");
-
-                output.append("Time: ")
-                    .append(fmt(event.optLong("time")))
-                    .append("\n");
-
-                long departure =
-                    event.optLong("departureTime", 0);
-
-                if (departure > 0) {
-                    output.append("Departure: ")
-                        .append(fmt(departure))
-                        .append("\nWaiting: ")
-                        .append(duration(
-                            event.optLong("waitingMillis")
-                        ))
-                        .append("\n");
-                }
-
-                String reason = event.optString("reason", "");
-
-                if (!reason.isEmpty()) {
-                    output.append("PRIVATE REASON: ")
-                        .append(reason)
-                        .append("\n");
-                }
-
-                output.append("-----------------------------\n");
+            if (activeJourneyId > 0) {
+                cursor = database.getStationEvents(activeJourneyId);
+            } else {
+                cursor = database.getAllStationEvents();
             }
 
-        } catch (Exception ignored) {
+            if (cursor != null && cursor.moveToFirst()) {
+                do {
+                    int eventTypeIndex = cursor.getColumnIndex("event_type");
+                    int stationIndex = cursor.getColumnIndex("station");
+                    int codeIndex = cursor.getColumnIndex("station_code");
+                    int timeIndex = cursor.getColumnIndex("event_time");
+                    int departureIndex = cursor.getColumnIndex("departure_time");
+                    int waitingIndex = cursor.getColumnIndex("waiting_millis");
+                    int reasonIndex = cursor.getColumnIndex("private_reason");
+
+                    String eventType = cursor.getString(eventTypeIndex);
+                    String station = cursor.getString(stationIndex);
+                    String code = cursor.getString(codeIndex);
+                    long eventTime = cursor.getLong(timeIndex);
+
+                    report.append(eventType)
+                        .append(" — ")
+                        .append(station)
+                        .append(" (")
+                        .append(code)
+                        .append(")\n")
+                        .append(fmt(eventTime));
+
+                    if (departureIndex >= 0 && waitingIndex >= 0) {
+                        long departure = cursor.getLong(departureIndex);
+                        long waiting = cursor.getLong(waitingIndex);
+
+                        if (departure > 0) {
+                            report.append("\nDeparture: ")
+                                .append(fmt(departure))
+                                .append("\nWaiting: ")
+                                .append(String.format(
+                                    Locale.getDefault(),
+                                    "%.1f minutes",
+                                    waiting / 60000.0
+                                ));
+                        }
+                    }
+
+                    if (reasonIndex >= 0) {
+                        String reason = cursor.getString(reasonIndex);
+                        if (reason != null && !reason.trim().isEmpty()) {
+                            report.append("\nPRIVATE NOTE: ").append(reason);
+                        }
+                    }
+
+                    report.append("\n\n");
+                } while (cursor.moveToNext());
+            } else {
+                report.append("No station records saved yet.");
+            }
+        } catch (Exception e) {
+            report.append("Could not read station history: ")
+                .append(e.getMessage());
+        } finally {
+            if (cursor != null) cursor.close();
         }
 
-        if (output.length() == 0) {
-            output.append("No station records yet.");
-        }
+        final String text = report.toString();
 
         new AlertDialog.Builder(this)
-            .setTitle("STATION HISTORY")
-            .setMessage(output.toString())
+            .setTitle("PERMANENT STATION HISTORY")
+            .setMessage(text)
             .setPositiveButton("CLOSE", null)
+            .setNeutralButton("SHARE", (d, w) ->
+                shareText(text, "Station history")
+            )
             .show();
     }
 
@@ -1492,6 +1452,7 @@ public class MainActivity extends Activity {
                     .putInt("next_index", nextIndex)
                     .apply();
 
+                clearPendingStation();
                 resetDetectionState();
                 refreshDashboard();
             })
@@ -1550,6 +1511,57 @@ public class MainActivity extends Activity {
             .show();
     }
 
+    // ---------------- JOURNEY COMPLETION ----------------
+
+    private void finishCurrentJourney() {
+        if (activeJourneyId <= 0) {
+            toast("There is no active database journey.");
+            return;
+        }
+
+        if (destinationIndex < 0 || destinationIndex >= route.length) {
+            toast("Final destination is not set.");
+            return;
+        }
+
+        new AlertDialog.Builder(this)
+            .setTitle("FINISH JOURNEY")
+            .setMessage(
+                "Confirm that the train has reached the selected final destination: " +
+                route[destinationIndex].name + "?"
+            )
+            .setPositiveButton("CONFIRM FINISH", (d, w) -> {
+                boolean finished = database.finishJourney(
+                    activeJourneyId,
+                    System.currentTimeMillis()
+                );
+
+                if (!finished) {
+                    toast("The database could not finish this journey.");
+                    return;
+                }
+
+                activeJourneyId = -1;
+
+                prefs.edit()
+                    .remove("origin_index")
+                    .remove("next_index")
+                    .apply();
+
+                originIndex = -1;
+                active = null;
+                nextIndex = 1;
+
+                clearPendingStation();
+                resetDetectionState();
+                refreshDashboard();
+
+                toast("Journey saved as completed.");
+            })
+            .setNegativeButton("CANCEL", null)
+            .show();
+    }
+
     // ---------------- MENU ----------------
 
     private void showMenu() {
@@ -1568,7 +1580,8 @@ public class MainActivity extends Activity {
             "RECORD RETURN TO ELD",
             "MONTHLY RATION RECORD",
             "DUTY HISTORY",
-            "OPEN TRANSLOGIC II"
+            "OPEN TRANSLOGIC II",
+            "FINISH CURRENT JOURNEY"
         };
 
         new AlertDialog.Builder(this)
@@ -1646,6 +1659,10 @@ public class MainActivity extends Activity {
                             )
                         );
                         break;
+
+                    case 15:
+                        finishCurrentJourney();
+                        break;
                 }
             })
             .setNegativeButton("CLOSE", null)
@@ -1681,6 +1698,10 @@ public class MainActivity extends Activity {
                 unregisterReceiver(receiver);
             } catch (Exception ignored) {
             }
+        }
+
+        if (database != null) {
+            database.close();
         }
 
         super.onDestroy();
