@@ -20,6 +20,12 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.setForeignKeyConstraintsEnabled(true);
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
 
         db.execSQL(
@@ -66,8 +72,7 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         int oldVersion,
         int newVersion
     ) {
-        // Future database upgrades will be handled here.
-        // Never delete existing journey records during an upgrade.
+        // Preserve existing records during future upgrades.
     }
 
     public long startJourney(
@@ -102,11 +107,9 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
 
     public long getActiveJourneyId() {
 
-        SQLiteDatabase db = getReadableDatabase();
-
-        Cursor cursor = db.rawQuery(
+        Cursor cursor = getReadableDatabase().rawQuery(
             "SELECT id FROM journeys " +
-            "WHERE status = 'ACTIVE' " +
+            "WHERE status='ACTIVE' " +
             "ORDER BY id DESC LIMIT 1",
             null
         );
@@ -136,8 +139,6 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
 
         if (journeyId <= 0) return -1;
 
-        SQLiteDatabase db = getWritableDatabase();
-
         ContentValues values = new ContentValues();
 
         values.put("journey_id", journeyId);
@@ -148,7 +149,11 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         values.put("latitude", latitude);
         values.put("longitude", longitude);
 
-        return db.insert(TABLE_EVENTS, null, values);
+        return getWritableDatabase().insert(
+            TABLE_EVENTS,
+            null,
+            values
+        );
     }
 
     public boolean recordDeparture(
@@ -162,8 +167,6 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
             return false;
         }
 
-        SQLiteDatabase db = getWritableDatabase();
-
         ContentValues values = new ContentValues();
 
         values.put("departure_time", departureTime);
@@ -172,7 +175,7 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
             departureTime - arrivalTime
         );
 
-        int updated = db.update(
+        int updated = getWritableDatabase().update(
             TABLE_EVENTS,
             values,
             "journey_id=? AND station_code=? " +
@@ -188,10 +191,36 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         return updated > 0;
     }
 
+    public long getLatestUnnotedArrivalId(long journeyId) {
+
+        Cursor cursor = getReadableDatabase().rawQuery(
+            "SELECT id FROM station_events " +
+            "WHERE journey_id=? " +
+            "AND event_type='STOP ARRIVAL' " +
+            "AND (private_reason IS NULL OR private_reason='') " +
+            "ORDER BY event_time DESC LIMIT 1",
+            new String[] { String.valueOf(journeyId) }
+        );
+
+        long id = -1;
+
+        try {
+            if (cursor.moveToFirst()) {
+                id = cursor.getLong(0);
+            }
+        } finally {
+            cursor.close();
+        }
+
+        return id;
+    }
+
     public boolean savePrivateReason(
         long eventId,
         String reason
     ) {
+
+        if (eventId <= 0) return false;
 
         ContentValues values = new ContentValues();
         values.put("private_reason", reason);
@@ -247,6 +276,17 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
             "FROM station_events WHERE journey_id=? " +
             "ORDER BY event_time ASC",
             new String[] { String.valueOf(journeyId) }
+        );
+    }
+
+    public Cursor getAllStationEvents() {
+
+        return getReadableDatabase().rawQuery(
+            "SELECT id, journey_id, event_type, station, " +
+            "station_code, event_time, departure_time, " +
+            "waiting_millis, private_reason, latitude, longitude " +
+            "FROM station_events ORDER BY event_time DESC",
+            null
         );
     }
 }
