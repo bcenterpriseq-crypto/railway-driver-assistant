@@ -14,7 +14,6 @@ import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -33,7 +32,6 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final int LOCATION_PERMISSION = 100;
-
     private static final String PREFS = "driver_assistant_new";
 
     private static final String ACTION_LOCATION =
@@ -41,44 +39,19 @@ public class MainActivity extends Activity {
 
     private final List<Station> route = Arrays.asList(
 
-            new Station("Nakuru", "NRO",
-                    -0.2834967, 36.0776333),
-
-            new Station("Menengai", "MNG",
-                    -0.2046750, 35.9650750),
-
-            new Station("Visoi", "VSO",
-                    -0.1089067, 35.7987583),
-
-            new Station("Sabatia", "SBT",
-                    -0.0279683, 35.7445383),
-
-            new Station("Maji Mazuri", "MZR",
-                    -0.0118517, 35.6935067),
-
-            new Station("Makutano", "MTN",
-                    -0.0618800, 35.6538783),
-
-            new Station("Equator", "EQA",
-                    -0.0004050, 35.5696150),
-
-            new Station("Timboroa", "TMB",
-                    0.0642633, 35.5419550),
-
-            new Station("Tumeiyo", "TUM",
-                    0.2265783, 35.5292983),
-
-            new Station("Kipkabus", "KPB",
-                    0.2989817, 35.5006400),
-
-            new Station("Kaptagat", "KPG",
-                    0.3714700, 35.4701383),
-
-            new Station("Plateau", "PLT",
-                    0.4356383, 35.3656233),
-
-            new Station("Eldoret", "ELD",
-                    0.5239033, 35.2723067)
+            new Station("Nakuru", "NRO", -0.2834967, 36.0776333),
+            new Station("Menengai", "MNG", -0.2046750, 35.9650750),
+            new Station("Visoi", "VSO", -0.1089067, 35.7987583),
+            new Station("Sabatia", "SBT", -0.0279683, 35.7445383),
+            new Station("Maji Mazuri", "MZR", -0.0118517, 35.6935067),
+            new Station("Makutano", "MTN", -0.0618800, 35.6538783),
+            new Station("Equator", "EQA", -0.0004050, 35.5696150),
+            new Station("Timboroa", "TMB", 0.0642633, 35.5419550),
+            new Station("Tumeiyo", "TUM", 0.2265783, 35.5292983),
+            new Station("Kipkabus", "KPB", 0.2989817, 35.5006400),
+            new Station("Kaptagat", "KPG", 0.3714700, 35.4701383),
+            new Station("Plateau", "PLT", 0.4356383, 35.3656233),
+            new Station("Eldoret", "ELD", 0.5239033, 35.2723067)
     );
 
     private StationDetector detector;
@@ -115,14 +88,17 @@ public class MainActivity extends Activity {
             double lon = intent.getDoubleExtra("lon", 0);
 
             float accuracy =
-                    intent.getFloatExtra("accuracy", 999);
+                    intent.getFloatExtra("accuracy", 9999);
 
+            // Missing GPS speed must never be treated as zero.
             float speed =
-                    intent.getFloatExtra("speed", 0);
+                    intent.getFloatExtra("speed", -1);
 
             long time =
-                    intent.getLongExtra("time",
-                            System.currentTimeMillis());
+                    intent.getLongExtra(
+                            "time",
+                            System.currentTimeMillis()
+                    );
 
             processLocation(lat, lon, accuracy, speed, time);
         }
@@ -160,7 +136,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------- SCREEN ----------------
+    // SCREEN
 
     private void buildScreen() {
 
@@ -184,7 +160,7 @@ public class MainActivity extends Activity {
         directionText = createText("Direction: Not selected", 18);
         stationText = createText("Next station: --", 22);
         distanceText = createText("Distance: --", 20);
-        speedText = createText("Speed: 0 km/h", 20);
+        speedText = createText("Speed: -- km/h", 20);
         statusText = createText("Waiting for destination", 18);
         arrivalText = createText("Arrival: --", 16);
         controlText = createText("Control message: --", 15);
@@ -197,14 +173,9 @@ public class MainActivity extends Activity {
         layout.addView(arrivalText);
         layout.addView(controlText);
 
-        destinationButton =
-                createButton("Select destination");
-
-        gpsButton =
-                createButton("START GPS TRACKING");
-
-        shareButton =
-                createButton("SHARE CONTROL MESSAGE");
+        destinationButton = createButton("Select destination");
+        gpsButton = createButton("START GPS TRACKING");
+        shareButton = createButton("SHARE CONTROL MESSAGE");
 
         layout.addView(destinationButton);
         layout.addView(gpsButton);
@@ -229,7 +200,6 @@ public class MainActivity extends Activity {
     private TextView createText(String value, int size) {
 
         TextView text = new TextView(this);
-
         text.setText(value);
         text.setTextSize(size);
         text.setTextColor(Color.BLACK);
@@ -241,7 +211,6 @@ public class MainActivity extends Activity {
     private Button createButton(String value) {
 
         Button button = new Button(this);
-
         button.setText(value);
         button.setAllCaps(false);
 
@@ -252,13 +221,12 @@ public class MainActivity extends Activity {
                 );
 
         params.setMargins(0, 12, 0, 12);
-
         button.setLayoutParams(params);
 
         return button;
     }
 
-    // ---------------- DESTINATION ----------------
+    // DESTINATION
 
     private void showDestinationPicker() {
 
@@ -286,8 +254,7 @@ public class MainActivity extends Activity {
 
                     getSharedPreferences(PREFS, MODE_PRIVATE)
                             .edit()
-                            .putInt("destination_index",
-                                    destinationIndex)
+                            .putInt("destination_index", destinationIndex)
                             .apply();
 
                     destinationButton.setText(
@@ -295,20 +262,29 @@ public class MainActivity extends Activity {
                             route.get(which).getName()
                     );
 
-                    stationText.setText("Next station: Detecting origin");
+                    stationText.setText(
+                            "Next station: Detecting origin"
+                    );
+
                     distanceText.setText("Distance: --");
-                    statusText.setText("Waiting to detect starting station");
+                    arrivalText.setText("Arrival: --");
+                    controlText.setText("Control message: --");
+
+                    statusText.setText(
+                            "Waiting to detect starting station"
+                    );
 
                     updateDirection();
                 })
                 .show();
     }
 
-    // ---------------- GPS PERMISSIONS ----------------
+    // GPS PERMISSIONS
 
     private void checkLocationPermission() {
 
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (checkSelfPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
 
             requestPermissions(
@@ -338,7 +314,8 @@ public class MainActivity extends Activity {
         if (requestCode == LOCATION_PERMISSION) {
 
             if (grantResults.length > 0 &&
-                    grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    grantResults[0] ==
+                            PackageManager.PERMISSION_GRANTED) {
 
                 startGpsService();
 
@@ -346,7 +323,7 @@ public class MainActivity extends Activity {
 
                 Toast.makeText(
                         this,
-                        "Location permission is required",
+                        "Precise location permission is required",
                         Toast.LENGTH_LONG
                 ).show();
             }
@@ -356,7 +333,6 @@ public class MainActivity extends Activity {
     private void startGpsService() {
 
         if (destinationIndex < 0) {
-
             showDestinationPicker();
             return;
         }
@@ -371,7 +347,6 @@ public class MainActivity extends Activity {
         }
 
         gpsButton.setText("GPS TRACKING ACTIVE");
-
         statusText.setText("Waiting for GPS readings");
     }
 
@@ -408,7 +383,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------- GPS PROCESSING ----------------
+    // GPS PROCESSING
 
     private void processLocation(
             double lat,
@@ -423,7 +398,7 @@ public class MainActivity extends Activity {
         }
 
         if (speed < 0 || speed > 180) {
-            statusText.setText("Invalid GPS speed");
+            statusText.setText("GPS speed unavailable or invalid");
             return;
         }
 
@@ -453,7 +428,8 @@ public class MainActivity extends Activity {
 
             stationText.setText(
                     "Starting station: " +
-                    result.station.getName()
+                    result.station.getName() +
+                    " (" + result.station.getCode() + ")"
             );
 
             distanceText.setText("Distance: Calculating");
@@ -488,10 +464,8 @@ public class MainActivity extends Activity {
 
             case STOP_CONFIRMED:
 
-                String arrivalTime = formatTime(result.arrivalTime);
-
                 arrivalText.setText(
-                        "Arrival: " + arrivalTime
+                        "Arrival: " + formatTime(result.arrivalTime)
                 );
 
                 controlText.setText(
@@ -500,6 +474,27 @@ public class MainActivity extends Activity {
                                 result.arrivalTime
                         )
                 );
+
+                if (result.stationIndex == destinationIndex) {
+
+                    stationText.setText(
+                            "FINAL DESTINATION: " +
+                            result.station.getName() +
+                            " (" + result.station.getCode() + ")"
+                    );
+
+                    statusText.setText(
+                            "Final destination stop confirmed"
+                    );
+
+                } else {
+
+                    stationText.setText(
+                            "Stopped at: " +
+                            result.station.getName() +
+                            " (" + result.station.getCode() + ")"
+                    );
+                }
 
                 Toast.makeText(
                         this,
@@ -536,23 +531,23 @@ public class MainActivity extends Activity {
 
                 updateNextStation();
 
+                if (detector.getNextStationIndex() < 0) {
+                    statusText.setText("Route completed");
+                }
+
                 break;
 
             default:
+
+                if (result.status.equals("Route completed")) {
+                    updateNextStation();
+                }
+
                 break;
-        }
-
-        if (result.status != null &&
-                result.status.contains("Final destination approaching")) {
-
-            stationText.setText(
-                    "Final destination: " +
-                    route.get(destinationIndex).getName()
-            );
         }
     }
 
-    // ---------------- DISPLAY ----------------
+    // DISPLAY
 
     private void updateNextStation() {
 
@@ -583,7 +578,10 @@ public class MainActivity extends Activity {
                 destinationIndex < 0 ||
                 originIndex >= route.size()) {
 
-            directionText.setText("Direction: Waiting for origin");
+            directionText.setText(
+                    "Direction: Waiting for origin"
+            );
+
             return;
         }
 
@@ -595,7 +593,7 @@ public class MainActivity extends Activity {
         );
     }
 
-    // ---------------- CONTROL MESSAGE ----------------
+    // CONTROL MESSAGE
 
     private String buildControlMessage(
             Station station,
@@ -635,7 +633,6 @@ public class MainActivity extends Activity {
         }
 
         Intent share = new Intent(Intent.ACTION_SEND);
-
         share.setType("text/plain");
         share.putExtra(Intent.EXTRA_TEXT, message);
 
@@ -653,10 +650,5 @@ public class MainActivity extends Activity {
                 "dd/MM/yyyy HH:mm:ss",
                 Locale.getDefault()
         ).format(new Date(time));
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
     }
 }
