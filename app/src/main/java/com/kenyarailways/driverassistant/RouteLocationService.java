@@ -4,11 +4,13 @@ package com.kenyarailways.driverassistant;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.location.*;
 import android.os.*;
 import java.util.Locale;
 
-public class RouteLocationService extends Service implements LocationListener {
+public class RouteLocationService extends Service
+        implements LocationListener {
 
     public static final String ACTION_LOCATION =
             "com.kenyarailways.driverassistant.LOCATION";
@@ -25,20 +27,39 @@ public class RouteLocationService extends Service implements LocationListener {
     @Override
     public void onCreate() {
         super.onCreate();
-        manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+
+        manager = (LocationManager)
+                getSystemService(LOCATION_SERVICE);
+
         createChannel();
     }
 
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
+    public int onStartCommand(
+            Intent intent, int flags, int startId) {
 
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        if (intent != null &&
+                ACTION_STOP.equals(intent.getAction())) {
+
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        startForeground(NOTIFICATION_ID,
-                notification("Starting GPS tracking"));
+        Notification notification =
+                notification("Starting GPS tracking");
+
+        if (Build.VERSION.SDK_INT >= 29) {
+
+            startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            );
+
+        } else {
+
+            startForeground(NOTIFICATION_ID, notification);
+        }
 
         startGpsTracking();
 
@@ -56,12 +77,16 @@ public class RouteLocationService extends Service implements LocationListener {
                 android.Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
 
+            tracking = false;
             updateNotification("Precise location permission required");
             return;
         }
 
         try {
-            if (!manager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+
+            if (!manager.isProviderEnabled(
+                    LocationManager.GPS_PROVIDER)) {
+
                 tracking = false;
                 updateNotification("GPS is switched off");
                 return;
@@ -81,10 +106,12 @@ public class RouteLocationService extends Service implements LocationListener {
             updateNotification("Waiting for GPS signal");
 
         } catch (SecurityException e) {
+
             tracking = false;
             updateNotification("GPS permission unavailable");
 
         } catch (Exception e) {
+
             tracking = false;
             updateNotification("Unable to start GPS tracking");
         }
@@ -93,7 +120,16 @@ public class RouteLocationService extends Service implements LocationListener {
     @Override
     public void onLocationChanged(Location location) {
 
-        if (location == null) return;
+        if (location == null || !tracking) return;
+
+        float accuracy = location.hasAccuracy()
+                ? location.getAccuracy()
+                : 9999f;
+
+        // Do not invent zero speed when GPS has no speed reading.
+        float speed = location.hasSpeed()
+                ? location.getSpeed() * 3.6f
+                : -1f;
 
         Intent intent = new Intent(ACTION_LOCATION);
 
@@ -101,26 +137,19 @@ public class RouteLocationService extends Service implements LocationListener {
 
         intent.putExtra("lat", location.getLatitude());
         intent.putExtra("lon", location.getLongitude());
-
-        intent.putExtra(
-                "accuracy",
-                location.hasAccuracy() ? location.getAccuracy() : 9999f
-        );
-
-        intent.putExtra(
-                "speed",
-                location.hasSpeed() ? location.getSpeed() * 3.6f : 0f
-        );
-
+        intent.putExtra("accuracy", accuracy);
+        intent.putExtra("speed", speed);
         intent.putExtra("time", location.getTime());
 
         sendBroadcast(intent);
 
-        String status = "GPS accuracy: " +
-                (location.hasAccuracy()
-                        ? String.format(Locale.getDefault(),
-                        "%.0f m", location.getAccuracy())
-                        : "Unknown");
+        String status =
+                "GPS accuracy: " +
+                String.format(
+                        Locale.getDefault(),
+                        "%.0f m",
+                        accuracy
+                );
 
         updateNotification(status);
     }
@@ -129,6 +158,7 @@ public class RouteLocationService extends Service implements LocationListener {
     public void onProviderDisabled(String provider) {
 
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
+
             tracking = false;
             updateNotification("GPS switched off");
         }
@@ -144,7 +174,9 @@ public class RouteLocationService extends Service implements LocationListener {
 
     @Override
     public void onStatusChanged(
-            String provider, int status, Bundle extras) {
+            String provider,
+            int status,
+            Bundle extras) {
     }
 
     private void createChannel() {
@@ -166,7 +198,9 @@ public class RouteLocationService extends Service implements LocationListener {
                     (NotificationManager)
                             getSystemService(NOTIFICATION_SERVICE);
 
-            nm.createNotificationChannel(channel);
+            if (nm != null) {
+                nm.createNotificationChannel(channel);
+            }
         }
     }
 
@@ -189,8 +223,11 @@ public class RouteLocationService extends Service implements LocationListener {
         Notification.Builder builder;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+
             builder = new Notification.Builder(this, CHANNEL_ID);
+
         } else {
+
             builder = new Notification.Builder(this);
         }
 
