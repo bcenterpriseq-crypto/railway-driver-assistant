@@ -2,7 +2,6 @@
 package com.kenyarailways.driverassistant.domain;
 
 import android.location.Location;
-
 import java.util.List;
 
 public class StationDetector {
@@ -25,13 +24,13 @@ public class StationDetector {
     }
 
     private static final double STATION_RADIUS_M = 50.0;
-
+    private static final double CLEAR_RADIUS_M = 80.0;
     private static final double ORIGIN_RADIUS_M = 500.0;
 
     private static final float STOP_SPEED_KMH = 2.5f;
+    private static final float ORIGIN_SPEED_KMH = 8.0f;
 
     private static final long STOP_CONFIRM_MS = 30000L;
-
     private static final long DEPARTURE_CONFIRM_MS = 10000L;
 
     private final List<Station> stations;
@@ -44,21 +43,19 @@ public class StationDetector {
     private boolean insideStation = false;
     private boolean stopped = false;
 
-    private int candidateIndex = -1;
-
     private long lowSpeedStart = 0;
     private long arrivalTime = 0;
     private long departureStart = 0;
 
     private double previousLat = Double.NaN;
     private double previousLon = Double.NaN;
-
     private long previousTime = 0;
 
     private int originCandidate = -1;
     private int originCount = 0;
 
     public StationDetector(List<Station> stations) {
+
         if (stations == null || stations.isEmpty()) {
             throw new IllegalArgumentException(
                     "Station list cannot be empty"
@@ -71,16 +68,20 @@ public class StationDetector {
     // ---------------- ROUTE SETUP ----------------
 
     public void setOrigin(int index) {
+
         if (!validIndex(index)) return;
 
         originIndex = index;
         originDetected = true;
 
-        resetProgress();
+        resetStationState();
+        resetGpsHistory();
+
         calculateNextStation();
     }
 
     public void setDestination(int index) {
+
         if (!validIndex(index)) return;
 
         destinationIndex = index;
@@ -115,33 +116,54 @@ public class StationDetector {
     }
 
     private int direction() {
-        return destinationIndex < originIndex ? -1 : 1;
+
+        if (destinationIndex < originIndex) {
+            return -1;
+        }
+
+        return 1;
     }
 
     private void calculateNextStation() {
+
+        if (!validIndex(originIndex)
+                || !validIndex(destinationIndex)
+                || originIndex == destinationIndex) {
+
+            nextStationIndex = -1;
+            resetStationState();
+            return;
+        }
+
         nextStationIndex = originIndex + direction();
+
         resetStationState();
     }
 
     public void resetToStart() {
-        if (!originDetected || !validIndex(originIndex)) return;
+
+        if (!originDetected
+                || !validIndex(originIndex)
+                || !validIndex(destinationIndex)) {
+            return;
+        }
 
         calculateNextStation();
         resetGpsHistory();
         resetOriginCandidate();
     }
 
-    // ---------------- RESTORE AFTER APP RESTART ----------------
+    // ---------------- RESTORE PENDING STOP ----------------
 
     public void restorePendingStop(
             int stationIndex,
-            long savedArrivalTime
-    ) {
-        if (!validIndex(stationIndex) || savedArrivalTime <= 0) {
+            long savedArrivalTime) {
+
+        if (!validIndex(stationIndex)
+                || savedArrivalTime <= 0) {
             return;
         }
 
-        candidateIndex = stationIndex;
         nextStationIndex = stationIndex;
 
         insideStation = true;
@@ -153,19 +175,20 @@ public class StationDetector {
         departureStart = 0;
     }
 
-    // ---------------- MAIN GPS PROCESSING ----------------
+    // ---------------- GPS PROCESSING ----------------
 
     public Result process(
             double latitude,
             double longitude,
             float speedKmh,
-            long time
-    ) {
+            long time) {
 
         Result result = new Result();
 
         if (!validCoordinate(latitude, longitude)
+                || !Float.isFinite(speedKmh)
                 || speedKmh < 0
+                || speedKmh > 180
                 || time <= 0) {
 
             result.status = "Invalid GPS reading";
@@ -173,22 +196,30 @@ public class StationDetector {
         }
 
         if (previousTime > 0 && time <= previousTime) {
+
             result.status = "Ignoring old GPS reading";
             return result;
         }
 
-        // Automatically identify the starting station.
+        // Detect starting station.
+
         if (!originDetected) {
 
-            detectOrigin(latitude, longitude, speedKmh, result);
+            detectOrigin(
+                    latitude,
+                    longitude,
+                    speedKmh,
+                    result
+            );
 
             saveGpsHistory(latitude, longitude, time);
-
             return result;
         }
 
         if (!validIndex(nextStationIndex)) {
+
             result.status = "Route completed";
+            saveGpsHistory(latitude, longitude, time);
             return result;
         }
 
@@ -207,15 +238,12 @@ public class StationDetector {
         result.distanceToEntranceM =
                 Math.max(0, distance - STATION_RADIUS_M);
 
-        if (nextStationIndex == destinationIndex) {
-            result.status = "Final destination approaching";
-            saveGpsHistory(latitude, longitude, time);
-            return result;
-        }
+        boolean insideNow = distance <= STATION_RADIUS_M;
 
         double segmentDistance = Double.MAX_VALUE;
 
         if (!Double.isNaN(previousLat)) {
+
             segmentDistance = distanceToSegment(
                     target.getLatitude(),
                     target.getLongitude(),
@@ -226,37 +254,39 @@ public class StationDetector {
             );
         }
 
-        boolean insideNow = distance <= STATION_RADIUS_M;
-
         boolean crossedZone =
                 segmentDistance <= STATION_RADIUS_M;
 
-        // ---------------- STATION ENTRY ----------------
+        // ---------------- ENTERING STATION ----------------
 
         if (!insideStation) {
 
-            if (insideNow) {
+            if (insideNow || crossedZone) {
 
-                enterStation(target, time);
+                insideStation = true;
 
-                result.status = "Inside station zone";
+                lowSpeedStart = 0;
+                departureStart = 0;
 
                 if (speedKmh <= STOP_SPEED_KMH) {
                     lowSpeedStart = time;
                 }
 
-                saveGpsHistory(latitude, longitude, time);
-                return result;
-            }
+                if (speedKmh > STOP_SPEED_KMH
+                        && !insideNow) {
 
-            // The train may have passed through the whole zone
-            // between two GPS readings.
-            if (crossedZone) {
+                    result.event = Event.PASSAGE;
+                    result.status =
+                            "Passing " + target.getName();
 
-                result.event = Event.PASSAGE;
-                result.status = "Passing " + target.getName();
+                    advanceStation();
 
-                advanceStation();
+                } else {
+
+                    result.status =
+                            "Inside station zone: "
+                                    + target.getName();
+                }
 
                 saveGpsHistory(latitude, longitude, time);
                 return result;
@@ -268,7 +298,7 @@ public class StationDetector {
             return result;
         }
 
-        // ---------------- TRAIN STOPPED ----------------
+        // ---------------- STOP DETECTION ----------------
 
         if (!stopped) {
 
@@ -281,56 +311,79 @@ public class StationDetector {
                 if (time - lowSpeedStart >= STOP_CONFIRM_MS) {
 
                     stopped = true;
-                    arrivalTime = lowSpeedStart + STOP_CONFIRM_MS;
+
+                    arrivalTime =
+                            lowSpeedStart + STOP_CONFIRM_MS;
 
                     result.event = Event.STOP_CONFIRMED;
                     result.arrivalTime = arrivalTime;
-                    result.status =
-                            "Stop confirmed at " + target.getName();
 
-                    saveGpsHistory(latitude, longitude, time);
-                    return result;
+                    result.status =
+                            "Stop confirmed at "
+                                    + target.getName();
+
+                } else {
+
+                    result.status =
+                            "Confirming stop at "
+                                    + target.getName();
                 }
 
-                result.status = "Confirming stop at "
-                        + target.getName();
-
-            } else {
+            } else if (speedKmh > STOP_SPEED_KMH) {
 
                 lowSpeedStart = 0;
 
-                if (!insideNow) {
+                if (distance > CLEAR_RADIUS_M) {
 
                     result.event = Event.PASSAGE;
-                    result.status = "Passing " + target.getName();
+
+                    result.status =
+                            "Passing " + target.getName();
 
                     advanceStation();
+
                 } else {
-                    result.status = "Passing through "
-                            + target.getName();
+
+                    result.status =
+                            "Passing through "
+                                    + target.getName();
                 }
+
+            } else {
+
+                result.status =
+                        "Checking stop at "
+                                + target.getName();
             }
+        }
 
-        } else {
+        // ---------------- DEPARTURE DETECTION ----------------
 
-            // ---------------- DEPARTURE ----------------
+        else {
 
-            if (!insideNow && speedKmh > STOP_SPEED_KMH) {
+            if (distance > CLEAR_RADIUS_M
+                    && speedKmh > STOP_SPEED_KMH) {
 
                 if (departureStart == 0) {
                     departureStart = time;
                 }
 
-                if (time - departureStart >= DEPARTURE_CONFIRM_MS) {
+                if (time - departureStart
+                        >= DEPARTURE_CONFIRM_MS) {
 
-                    result.event = Event.DEPARTURE_CONFIRMED;
+                    result.event =
+                            Event.DEPARTURE_CONFIRMED;
+
                     result.arrivalTime = arrivalTime;
-                    result.status = "Departure confirmed from "
-                            + target.getName();
+
+                    result.status =
+                            "Departure confirmed from "
+                                    + target.getName();
 
                     advanceStation();
 
                 } else {
+
                     result.status = "Confirming departure";
                 }
 
@@ -338,7 +391,8 @@ public class StationDetector {
 
                 departureStart = 0;
 
-                result.status = "Stopped at " + target.getName();
+                result.status =
+                        "Stopped at " + target.getName();
             }
         }
 
@@ -353,10 +407,10 @@ public class StationDetector {
             double latitude,
             double longitude,
             float speedKmh,
-            Result result
-    ) {
+            Result result) {
 
         if (!validIndex(destinationIndex)) {
+
             result.status = "Select destination first";
             return;
         }
@@ -381,10 +435,11 @@ public class StationDetector {
 
         if (nearest < 0
                 || nearestDistance > ORIGIN_RADIUS_M
-                || speedKmh > 8.0f
+                || speedKmh > ORIGIN_SPEED_KMH
                 || nearest == destinationIndex) {
 
             resetOriginCandidate();
+
             result.status = "Detecting starting station";
             return;
         }
@@ -399,8 +454,9 @@ public class StationDetector {
         result.station = stations.get(nearest);
         result.stationIndex = nearest;
 
-        result.status = "Checking starting station "
-                + stations.get(nearest).getName();
+        result.status =
+                "Checking starting station "
+                        + stations.get(nearest).getName();
 
         if (originCount >= 3) {
 
@@ -410,33 +466,31 @@ public class StationDetector {
             calculateNextStation();
 
             result.event = Event.ORIGIN_DETECTED;
-            result.status = "Starting station detected: "
-                    + stations.get(nearest).getName();
+
+            result.status =
+                    "Starting station detected: "
+                            + stations.get(nearest).getName();
         }
     }
 
     private void resetOriginCandidate() {
+
         originCandidate = -1;
         originCount = 0;
     }
 
     // ---------------- STATION STATE ----------------
 
-    private void enterStation(Station station, long time) {
-
-        insideStation = true;
-        stopped = false;
-
-        candidateIndex = nextStationIndex;
-
-        lowSpeedStart = 0;
-        arrivalTime = 0;
-        departureStart = 0;
-    }
-
     private void advanceStation() {
 
-        nextStationIndex += direction();
+        if (nextStationIndex == destinationIndex) {
+
+            nextStationIndex = -1;
+
+        } else {
+
+            nextStationIndex += direction();
+        }
 
         resetStationState();
     }
@@ -446,27 +500,22 @@ public class StationDetector {
         insideStation = false;
         stopped = false;
 
-        candidateIndex = -1;
-
         lowSpeedStart = 0;
         arrivalTime = 0;
         departureStart = 0;
     }
 
-    private void resetProgress() {
-        resetStationState();
-        resetGpsHistory();
-    }
-
     private void resetGpsHistory() {
+
         previousLat = Double.NaN;
         previousLon = Double.NaN;
         previousTime = 0;
     }
 
-    // ---------------- GPS DISTANCE CALCULATIONS ----------------
+    // ---------------- DISTANCE CALCULATIONS ----------------
 
     private boolean validCoordinate(double lat, double lon) {
+
         return Double.isFinite(lat)
                 && Double.isFinite(lon)
                 && lat >= -90 && lat <= 90
@@ -477,46 +526,47 @@ public class StationDetector {
             double lat1,
             double lon1,
             double lat2,
-            double lon2
-    ) {
+            double lon2) {
 
         float[] distance = new float[1];
 
         Location.distanceBetween(
-                lat1, lon1,
-                lat2, lon2,
+                lat1,
+                lon1,
+                lat2,
+                lon2,
                 distance
         );
 
         return distance[0];
     }
 
-    /*
-     * Calculates the shortest distance from the station centre
-     * to the previous-to-current GPS segment.
-     *
-     * This helps detect a station even when GPS samples skip
-     * over the station zone.
-     */
     private double distanceToSegment(
             double centerLat,
             double centerLon,
             double lat1,
             double lon1,
             double lat2,
-            double lon2
-    ) {
+            double lon2) {
 
         double metresPerDegreeLat = 111320.0;
 
         double metresPerDegreeLon =
-                111320.0 * Math.cos(Math.toRadians(centerLat));
+                111320.0 * Math.cos(
+                        Math.toRadians(centerLat)
+                );
 
-        double x1 = (lon1 - centerLon) * metresPerDegreeLon;
-        double y1 = (lat1 - centerLat) * metresPerDegreeLat;
+        double x1 =
+                (lon1 - centerLon) * metresPerDegreeLon;
 
-        double x2 = (lon2 - centerLon) * metresPerDegreeLon;
-        double y2 = (lat2 - centerLat) * metresPerDegreeLat;
+        double y1 =
+                (lat1 - centerLat) * metresPerDegreeLat;
+
+        double x2 =
+                (lon2 - centerLon) * metresPerDegreeLon;
+
+        double y2 =
+                (lat2 - centerLat) * metresPerDegreeLat;
 
         double dx = x2 - x1;
         double dy = y2 - y1;
@@ -524,10 +574,12 @@ public class StationDetector {
         double lengthSquared = dx * dx + dy * dy;
 
         if (lengthSquared == 0) {
+
             return Math.sqrt(x1 * x1 + y1 * y1);
         }
 
-        double t = -(x1 * dx + y1 * dy) / lengthSquared;
+        double t =
+                -(x1 * dx + y1 * dy) / lengthSquared;
 
         t = Math.max(0, Math.min(1, t));
 
@@ -535,15 +587,16 @@ public class StationDetector {
         double closestY = y1 + t * dy;
 
         return Math.sqrt(
-                closestX * closestX + closestY * closestY
+                closestX * closestX
+                        + closestY * closestY
         );
     }
 
     private void saveGpsHistory(
             double latitude,
             double longitude,
-            long time
-    ) {
+            long time) {
+
         previousLat = latitude;
         previousLon = longitude;
         previousTime = time;
