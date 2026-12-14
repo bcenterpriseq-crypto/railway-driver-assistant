@@ -1,11 +1,12 @@
+
 package com.kenyarailways.driverassistant.domain;
 
 public class Station {
 
-    private final String name;
-    private final String code;
-    private final double latitude;
-    private final double longitude;
+    public final String name;
+    public final String code;
+    public final double lat;
+    public final double lon;
 
     public Station(
             String name,
@@ -15,8 +16,8 @@ public class Station {
     ) {
         this.name = name;
         this.code = code;
-        this.latitude = latitude;
-        this.longitude = longitude;
+        this.lat = latitude;
+        this.lon = longitude;
     }
 
     public String getName() {
@@ -28,10 +29,10 @@ public class Station {
     }
 
     public double getLatitude() {
-        return latitude;
+        return lat;
     }
 
     public double getLongitude() {
-        return longitude;
+        return lon;
     }
 }
