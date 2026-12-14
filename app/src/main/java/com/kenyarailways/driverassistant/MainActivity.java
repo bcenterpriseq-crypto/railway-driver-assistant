@@ -38,7 +38,6 @@ public class MainActivity extends Activity {
             "com.kenyarailways.driverassistant.LOCATION";
 
     private final List<Station> route = Arrays.asList(
-
             new Station("Nakuru", "NRO", -0.2834967, 36.0776333),
             new Station("Menengai", "MNG", -0.2046750, 35.9650750),
             new Station("Visoi", "VSO", -0.1089067, 35.7987583),
@@ -55,6 +54,11 @@ public class MainActivity extends Activity {
     );
 
     private StationDetector detector;
+    private JourneyDatabaseHelper database;
+
+    private long journeyId = -1;
+    private long lastArrivalTime = 0;
+    private String lastArrivalStationCode = "";
 
     private TextView statusText;
     private TextView stationText;
@@ -67,15 +71,16 @@ public class MainActivity extends Activity {
     private Button destinationButton;
     private Button gpsButton;
     private Button shareButton;
+    private Button historyButton;
 
     private int destinationIndex = -1;
     private int originIndex = -1;
 
     private boolean receiverRegistered = false;
+    private boolean journeySaved = false;
 
     private final BroadcastReceiver locationReceiver =
             new BroadcastReceiver() {
-
         @Override
         public void onReceive(Context context, Intent intent) {
 
@@ -90,7 +95,6 @@ public class MainActivity extends Activity {
             float accuracy =
                     intent.getFloatExtra("accuracy", 9999);
 
-            // Missing GPS speed must never be treated as zero.
             float speed =
                     intent.getFloatExtra("speed", -1);
 
@@ -108,6 +112,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        database = new JourneyDatabaseHelper(this);
         detector = new StationDetector(route);
 
         buildScreen();
@@ -176,10 +181,12 @@ public class MainActivity extends Activity {
         destinationButton = createButton("Select destination");
         gpsButton = createButton("START GPS TRACKING");
         shareButton = createButton("SHARE CONTROL MESSAGE");
+        historyButton = createButton("JOURNEY HISTORY");
 
         layout.addView(destinationButton);
         layout.addView(gpsButton);
         layout.addView(shareButton);
+        layout.addView(historyButton);
 
         destinationButton.setOnClickListener(v ->
                 showDestinationPicker()
@@ -192,6 +199,14 @@ public class MainActivity extends Activity {
         shareButton.setOnClickListener(v ->
                 shareControlMessage()
         );
+
+        historyButton.setOnClickListener(v -> {
+            Intent intent = new Intent(
+                    MainActivity.this,
+                    JourneyHistoryActivity.class
+            );
+            startActivity(intent);
+        });
 
         scroll.addView(layout);
         setContentView(scroll);
@@ -251,6 +266,10 @@ public class MainActivity extends Activity {
                     detector.setDestination(destinationIndex);
 
                     originIndex = -1;
+                    journeyId = -1;
+                    journeySaved = false;
+                    lastArrivalTime = 0;
+                    lastArrivalStationCode = "";
 
                     getSharedPreferences(PREFS, MODE_PRIVATE)
                             .edit()
@@ -358,15 +377,12 @@ public class MainActivity extends Activity {
                 new IntentFilter(ACTION_LOCATION);
 
         if (Build.VERSION.SDK_INT >= 33) {
-
             registerReceiver(
                     locationReceiver,
                     filter,
                     Context.RECEIVER_NOT_EXPORTED
             );
-
         } else {
-
             registerReceiver(locationReceiver, filter);
         }
 
@@ -383,7 +399,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // GPS PROCESSING
+    // GPS PROCESSING AND DATABASE SAVING
 
     private void processLocation(
             double lat,
@@ -422,24 +438,7 @@ public class MainActivity extends Activity {
 
         if (result.event == StationDetector.Event.ORIGIN_DETECTED) {
 
-            originIndex = result.stationIndex;
-
-            updateDirection();
-
-            stationText.setText(
-                    "Starting station: " +
-                    result.station.getName() +
-                    " (" + result.station.getCode() + ")"
-            );
-
-            distanceText.setText("Distance: Calculating");
-
-            Toast.makeText(
-                    this,
-                    "Starting station detected",
-                    Toast.LENGTH_SHORT
-            ).show();
-
+            handleOriginDetected(result, time, lat, lon);
             return;
         }
 
@@ -463,88 +462,241 @@ public class MainActivity extends Activity {
         switch (result.event) {
 
             case STOP_CONFIRMED:
-
-                arrivalText.setText(
-                        "Arrival: " + formatTime(result.arrivalTime)
-                );
-
-                controlText.setText(
-                        buildControlMessage(
-                                result.station,
-                                result.arrivalTime
-                        )
-                );
-
-                if (result.stationIndex == destinationIndex) {
-
-                    stationText.setText(
-                            "FINAL DESTINATION: " +
-                            result.station.getName() +
-                            " (" + result.station.getCode() + ")"
-                    );
-
-                    statusText.setText(
-                            "Final destination stop confirmed"
-                    );
-
-                } else {
-
-                    stationText.setText(
-                            "Stopped at: " +
-                            result.station.getName() +
-                            " (" + result.station.getCode() + ")"
-                    );
-                }
-
-                Toast.makeText(
-                        this,
-                        "STOP CONFIRMED: " +
-                                result.station.getName(),
-                        Toast.LENGTH_LONG
-                ).show();
-
+                handleStationArrival(result, lat, lon);
                 break;
 
             case PASSAGE:
-
-                Toast.makeText(
-                        this,
-                        "PASSING TRAIN: " +
-                                result.station.getName(),
-                        Toast.LENGTH_SHORT
-                ).show();
-
+                handlePassage(result, time, lat, lon);
                 updateNextStation();
-
                 break;
 
             case DEPARTURE_CONFIRMED:
-
-                arrivalText.setText("Arrival: Completed");
-
-                Toast.makeText(
-                        this,
-                        "Departure confirmed from " +
-                                result.station.getName(),
-                        Toast.LENGTH_SHORT
-                ).show();
-
+                handleDeparture(result, time, lat, lon);
                 updateNextStation();
 
                 if (detector.getNextStationIndex() < 0) {
                     statusText.setText("Route completed");
                 }
-
                 break;
 
             default:
-
-                if (result.status.equals("Route completed")) {
-                    updateNextStation();
-                }
-
                 break;
         }
+    }
+
+    private void handleOriginDetected(
+            StationDetector.Result result,
+            long time,
+            double lat,
+            double lon) {
+
+        originIndex = result.stationIndex;
+
+        Station origin = result.station;
+        Station destination = route.get(destinationIndex);
+
+        String direction =
+                origin.getCode() + " → " + destination.getCode();
+
+        journeyId = database.startJourney(
+                "Not entered",
+                "Not entered",
+                "Not entered",
+                origin.getName(),
+                origin.getCode(),
+                destination.getName(),
+                destination.getCode(),
+                direction,
+                time
+        );
+
+        if (journeyId > 0) {
+
+            journeySaved = true;
+
+            database.addStationEvent(
+                    journeyId,
+                    "STARTING STATION",
+                    origin.getName(),
+                    origin.getCode(),
+                    time,
+                    lat,
+                    lon
+            );
+
+            Toast.makeText(
+                    this,
+                    "Journey saved on this phone",
+                    Toast.LENGTH_LONG
+            ).show();
+
+        } else {
+
+            journeySaved = false;
+
+            Toast.makeText(
+                    this,
+                    "Could not save journey",
+                    Toast.LENGTH_LONG
+            ).show();
+        }
+
+        updateDirection();
+
+        stationText.setText(
+                "Starting station: " +
+                origin.getName() +
+                " (" + origin.getCode() + ")"
+        );
+
+        distanceText.setText("Distance: Calculating");
+
+        statusText.setText(
+                "Starting station detected. Waiting for departure."
+        );
+    }
+
+    private void handleStationArrival(
+            StationDetector.Result result,
+            double lat,
+            double lon) {
+
+        Station station = result.station;
+        long arrival = result.arrivalTime;
+
+        arrivalText.setText(
+                "Arrival: " + formatTime(arrival)
+        );
+
+        controlText.setText(
+                buildControlMessage(station, arrival)
+        );
+
+        if (journeySaved && journeyId > 0) {
+
+            database.addStationEvent(
+                    journeyId,
+                    "STOP ARRIVAL",
+                    station.getName(),
+                    station.getCode(),
+                    arrival,
+                    lat,
+                    lon
+            );
+
+            lastArrivalTime = arrival;
+            lastArrivalStationCode = station.getCode();
+        }
+
+        if (result.stationIndex == destinationIndex) {
+
+            stationText.setText(
+                    "FINAL DESTINATION: " +
+                    station.getName() +
+                    " (" + station.getCode() + ")"
+            );
+
+            statusText.setText(
+                    "Final destination stop confirmed"
+            );
+
+            if (journeySaved && journeyId > 0) {
+                database.finishJourney(journeyId, arrival);
+                journeySaved = false;
+            }
+
+            Toast.makeText(
+                    this,
+                    "Journey completed and saved",
+                    Toast.LENGTH_LONG
+            ).show();
+
+        } else {
+
+            stationText.setText(
+                    "Stopped at: " +
+                    station.getName() +
+                    " (" + station.getCode() + ")"
+            );
+
+            Toast.makeText(
+                    this,
+                    "STOP CONFIRMED: " + station.getName(),
+                    Toast.LENGTH_LONG
+            ).show();
+        }
+    }
+
+    private void handlePassage(
+            StationDetector.Result result,
+            long time,
+            double lat,
+            double lon) {
+
+        Station station = result.station;
+
+        if (journeySaved && journeyId > 0) {
+
+            database.addStationEvent(
+                    journeyId,
+                    "PASSAGE",
+                    station.getName(),
+                    station.getCode(),
+                    time,
+                    lat,
+                    lon
+            );
+        }
+
+        Toast.makeText(
+                this,
+                "PASSING TRAIN: " + station.getName(),
+                Toast.LENGTH_SHORT
+        ).show();
+    }
+
+    private void handleDeparture(
+            StationDetector.Result result,
+            long time,
+            double lat,
+            double lon) {
+
+        Station station = result.station;
+
+        if (journeySaved && journeyId > 0) {
+
+            if (result.stationIndex == originIndex) {
+
+                database.addStationEvent(
+                        journeyId,
+                        "ORIGIN DEPARTURE",
+                        station.getName(),
+                        station.getCode(),
+                        time,
+                        lat,
+                        lon
+                );
+
+            } else if (lastArrivalTime > 0 &&
+                    station.getCode().equals(lastArrivalStationCode)) {
+
+                database.recordDeparture(
+                        journeyId,
+                        station.getCode(),
+                        lastArrivalTime,
+                        time
+                );
+
+                lastArrivalTime = 0;
+                lastArrivalStationCode = "";
+            }
+        }
+
+        Toast.makeText(
+                this,
+                "Departure confirmed from " + station.getName(),
+                Toast.LENGTH_SHORT
+        ).show();
     }
 
     // DISPLAY
