@@ -1,4 +1,5 @@
 
+<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
@@ -15,6 +16,10 @@
         android:label="Railway Driver Assistant"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:supportsRtl="true">
+
+        <activity
+            android:name=".JourneyHistoryActivity"
+            android:exported="false"/>
 
         <activity
             android:name=".MainActivity"
