@@ -38,10 +38,6 @@ public class StationDetector {
         }
     }
 
-    /*
-     * Complete detector state.
-     * This can be saved locally and restored after an app restart.
-     */
     public static class State {
 
         public int destinationIndex = -1;
@@ -101,12 +97,17 @@ public class StationDetector {
     private long lowSpeedStartTime = 0;
     private long arrivalTime = 0;
     private long movingStartTime = 0;
-
     private long lastSampleTime = 0;
 
     private Station currentStation;
 
     public StationDetector(List<Station> stations) {
+        if (stations == null || stations.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Station list cannot be empty"
+            );
+        }
+
         this.stations = stations;
     }
 
@@ -114,6 +115,7 @@ public class StationDetector {
 
         if (index < 0 || index >= stations.size()) {
             destinationIndex = -1;
+            resetDetection();
             return;
         }
 
@@ -141,10 +143,6 @@ public class StationDetector {
         return direction;
     }
 
-    /*
-     * Create a snapshot of the current detector state.
-     * MainActivity can save this snapshot in SharedPreferences.
-     */
     public State saveState() {
 
         State state = new State();
@@ -155,7 +153,8 @@ public class StationDetector {
         state.direction = direction;
 
         state.originDetected = originDetected;
-        state.originDepartureConfirmed = originDepartureConfirmed;
+        state.originDepartureConfirmed =
+                originDepartureConfirmed;
         state.routeCompleted = routeCompleted;
 
         state.originReadings = originReadings;
@@ -178,10 +177,6 @@ public class StationDetector {
         return state;
     }
 
-    /*
-     * Restore a previously saved detector state.
-     * This method deliberately does not call resetDetection().
-     */
     public boolean restoreState(State state) {
 
         if (state == null) {
@@ -208,8 +203,7 @@ public class StationDetector {
             return false;
         }
 
-        if (state.originDetected &&
-                state.originIndex < 0) {
+        if (state.originDetected && state.originIndex < 0) {
             return false;
         }
 
@@ -220,6 +214,10 @@ public class StationDetector {
         }
 
         if (state.originDetected) {
+
+            if (state.destinationIndex == state.originIndex) {
+                return false;
+            }
 
             int expectedDirection =
                     state.destinationIndex > state.originIndex
@@ -238,6 +236,10 @@ public class StationDetector {
         if (!state.routeCompleted &&
                 state.originDepartureConfirmed &&
                 state.nextStationIndex < 0) {
+            return false;
+        }
+
+        if (state.arrivalConfirmed && state.arrivalTime <= 0) {
             return false;
         }
 
@@ -310,17 +312,30 @@ public class StationDetector {
     ) {
 
         if (destinationIndex < 0) {
-            return result(Event.NONE, null, -1, 0,
-                    "Select destination first");
+            return result(
+                    Event.NONE, null, -1, 0,
+                    "Select destination first"
+            );
         }
 
-        if (speedKmh < 0 || speedKmh > 180) {
-            return result(Event.NONE, null, -1, 0,
-                    "Invalid GPS speed");
+        if (!Double.isFinite(latitude) ||
+                !Double.isFinite(longitude) ||
+                latitude < -90 || latitude > 90 ||
+                longitude < -180 || longitude > 180 ||
+                !Float.isFinite(speedKmh) ||
+                speedKmh < 0 || speedKmh > 180 ||
+                time <= 0) {
+
+            return result(
+                    Event.NONE, null, -1, 0,
+                    "Invalid GPS reading"
+            );
         }
 
         if (lastSampleTime > 0 &&
-                time - lastSampleTime > MAX_SAMPLE_GAP_MS) {
+                (time <= lastSampleTime ||
+                        time - lastSampleTime >
+                                MAX_SAMPLE_GAP_MS)) {
 
             lowSpeedStartTime = 0;
             movingStartTime = 0;
@@ -328,19 +343,23 @@ public class StationDetector {
 
             if (!arrivalConfirmed) {
                 passagePending = false;
+                arrivalTime = 0;
             }
         }
 
         lastSampleTime = time;
 
         if (routeCompleted) {
-            return result(Event.NONE, null, -1, 0,
-                    "Route completed");
+            return result(
+                    Event.NONE, null, -1, 0,
+                    "Route completed"
+            );
         }
 
         if (!originDetected) {
-            return detectOrigin(latitude, longitude,
-                    speedKmh, time);
+            return detectOrigin(
+                    latitude, longitude, speedKmh, time
+            );
         }
 
         if (!originDepartureConfirmed) {
@@ -352,8 +371,10 @@ public class StationDetector {
         if (nextStationIndex < 0 ||
                 nextStationIndex >= stations.size()) {
 
-            return result(Event.NONE, null, -1, 0,
-                    "Route completed");
+            return result(
+                    Event.NONE, null, -1, 0,
+                    "Route completed"
+            );
         }
 
         return detectNextStation(
@@ -397,8 +418,10 @@ public class StationDetector {
             originReadings = 0;
             originFirstTime = 0;
 
-            return result(Event.NONE, null, -1, 0,
-                    "Waiting to detect starting station");
+            return result(
+                    Event.NONE, null, -1, 0,
+                    "Waiting to detect starting station"
+            );
         }
 
         if (originReadings == 0) {
@@ -408,23 +431,20 @@ public class StationDetector {
         originReadings++;
 
         if (originReadings < 3) {
-            return result(Event.NONE,
+            return result(
+                    Event.NONE,
                     stations.get(nearestIndex),
                     nearestIndex,
                     nearestDistance,
-                    "Confirming starting station");
+                    "Confirming starting station"
+            );
         }
 
         originIndex = nearestIndex;
 
-        if (destinationIndex > originIndex) {
-            direction = 1;
-        } else {
-            direction = -1;
-        }
+        direction = destinationIndex > originIndex ? 1 : -1;
 
         originDetected = true;
-
         nextStationIndex = originIndex;
 
         return result(
@@ -463,9 +483,7 @@ public class StationDetector {
                     DEPARTURE_CONFIRM_MS) {
 
                 originDepartureConfirmed = true;
-
-                nextStationIndex =
-                        originIndex + direction;
+                nextStationIndex = originIndex + direction;
 
                 resetStationState();
 
@@ -538,6 +556,7 @@ public class StationDetector {
                     arrivalConfirmed = true;
 
                     if (nextStationIndex == destinationIndex) {
+
                         routeCompleted = true;
                         nextStationIndex = -1;
 
@@ -574,12 +593,19 @@ public class StationDetector {
 
             } else {
 
-                lowSpeedStartTime = 0;
-                arrivalTime = 0;
-
+                /*
+                 * IMPORTANT:
+                 * Do not erase a confirmed arrival time.
+                 * It is needed later to calculate waiting time
+                 * when departure is confirmed.
+                 */
                 if (!arrivalConfirmed) {
+                    lowSpeedStartTime = 0;
+                    arrivalTime = 0;
                     passagePending = true;
                 }
+
+                movingStartTime = 0;
             }
         }
 
@@ -597,7 +623,6 @@ public class StationDetector {
                 if (arrivalConfirmed) {
 
                     int departedIndex = nextStationIndex;
-
                     long savedArrivalTime = arrivalTime;
 
                     nextStationIndex += direction;
@@ -658,7 +683,6 @@ public class StationDetector {
 
         if (distance > DEPARTURE_DISTANCE_M &&
                 !insideStationZone) {
-
             movingStartTime = 0;
         }
 
@@ -679,7 +703,9 @@ public class StationDetector {
             double distance,
             String status
     ) {
-        return result(event, station, index, distance, 0, status);
+        return result(
+                event, station, index, distance, 0, status
+        );
     }
 
     private Result result(
@@ -718,9 +744,12 @@ public class StationDetector {
                 Math.cos(Math.toRadians(lat2)) *
                 Math.sin(dLon / 2) * Math.sin(dLon / 2);
 
+        // Protect against floating-point rounding errors.
+        a = Math.max(0.0, Math.min(1.0, a));
+
         double c = 2 * Math.atan2(
                 Math.sqrt(a),
-                Math.sqrt(1 - a)
+                Math.sqrt(1.0 - a)
         );
 
         return earthRadius * c;
