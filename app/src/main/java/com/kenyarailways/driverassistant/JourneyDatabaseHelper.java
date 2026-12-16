@@ -7,16 +7,20 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
+import com.kenyarailways.driverassistant.domain.StationDetector;
+
 public class JourneyDatabaseHelper extends SQLiteOpenHelper {
 
     private static final String DATABASE_NAME =
             "railway_journeys.db";
 
-    // Keep version 1 to preserve the existing database schema.
-    private static final int DATABASE_VERSION = 1;
+    // Version 2 adds persistent detector-state storage.
+    private static final int DATABASE_VERSION = 2;
 
     private static final String TABLE_JOURNEYS = "journeys";
     private static final String TABLE_EVENTS = "station_events";
+    private static final String TABLE_DETECTOR_STATE =
+            "detector_state";
 
     public JourneyDatabaseHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
@@ -67,6 +71,35 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
                 "CREATE INDEX event_journey_index " +
                 "ON station_events(journey_id)"
         );
+
+        createDetectorStateTable(db);
+    }
+
+    private void createDetectorStateTable(SQLiteDatabase db) {
+
+        db.execSQL(
+                "CREATE TABLE IF NOT EXISTS detector_state (" +
+                "journey_id INTEGER PRIMARY KEY," +
+                "destination_index INTEGER," +
+                "origin_index INTEGER," +
+                "next_station_index INTEGER," +
+                "direction INTEGER," +
+                "origin_detected INTEGER," +
+                "origin_departure_confirmed INTEGER," +
+                "route_completed INTEGER," +
+                "origin_readings INTEGER," +
+                "origin_first_time INTEGER," +
+                "inside_station_zone INTEGER," +
+                "arrival_confirmed INTEGER," +
+                "passage_pending INTEGER," +
+                "low_speed_start_time INTEGER," +
+                "arrival_time INTEGER," +
+                "moving_start_time INTEGER," +
+                "last_sample_time INTEGER," +
+                "current_station_index INTEGER," +
+                "FOREIGN KEY(journey_id) REFERENCES journeys(id) " +
+                "ON DELETE CASCADE)"
+        );
     }
 
     @Override
@@ -75,13 +108,19 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
             int oldVersion,
             int newVersion) {
 
-        // Do not delete existing journeys.
-        // Future database changes must use safe migrations.
+        // Preserve all existing journey and station-event records.
+        if (oldVersion < 2) {
+            createDetectorStateTable(db);
+        }
     }
 
+    // -------------------------------------------------
+    // JOURNEY CREATION AND RECOVERY
+    // -------------------------------------------------
+
     /**
-     * Starts a journey only when no active journey exists.
-     * If one already exists, returns its ID so it can be resumed.
+     * Creates a journey if none is active.
+     * Returns the existing active journey ID if one exists.
      */
     public long startJourney(
             String train,
@@ -154,6 +193,9 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * Returns the ID of the current active journey.
+     */
     public long getActiveJourneyId() {
 
         Cursor cursor = getReadableDatabase().rawQuery(
@@ -166,17 +208,202 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         long id = -1;
 
         try {
-
             if (cursor.moveToFirst()) {
                 id = cursor.getLong(0);
             }
-
         } finally {
             cursor.close();
         }
 
         return id;
     }
+
+    /**
+     * Returns the active journey details.
+     *
+     * Column order:
+     * 0 id
+     * 1 train
+     * 2 so
+     * 3 locomotive
+     * 4 origin
+     * 5 origin_code
+     * 6 destination
+     * 7 destination_code
+     * 8 direction
+     * 9 start_time
+     * 10 end_time
+     * 11 status
+     *
+     * The caller must close the returned Cursor.
+     */
+    public Cursor getActiveJourney() {
+
+        return getReadableDatabase().rawQuery(
+                "SELECT id, train, so, locomotive, origin, " +
+                "origin_code, destination, destination_code, " +
+                "direction, start_time, end_time, status " +
+                "FROM journeys WHERE status='ACTIVE' " +
+                "ORDER BY id DESC LIMIT 1",
+                null
+        );
+    }
+
+    // -------------------------------------------------
+    // DETECTOR STATE PERSISTENCE
+    // -------------------------------------------------
+
+    /**
+     * Saves the complete StationDetector state
+     * against an active journey.
+     */
+    public boolean saveDetectorState(
+            long journeyId,
+            StationDetector.State state) {
+
+        if (journeyId <= 0 || state == null) {
+            return false;
+        }
+
+        SQLiteDatabase db = getWritableDatabase();
+
+        ContentValues values = new ContentValues();
+
+        values.put("journey_id", journeyId);
+
+        values.put("destination_index", state.destinationIndex);
+        values.put("origin_index", state.originIndex);
+        values.put("next_station_index", state.nextStationIndex);
+        values.put("direction", state.direction);
+
+        values.put("origin_detected",
+                state.originDetected ? 1 : 0);
+
+        values.put("origin_departure_confirmed",
+                state.originDepartureConfirmed ? 1 : 0);
+
+        values.put("route_completed",
+                state.routeCompleted ? 1 : 0);
+
+        values.put("origin_readings", state.originReadings);
+        values.put("origin_first_time", state.originFirstTime);
+
+        values.put("inside_station_zone",
+                state.insideStationZone ? 1 : 0);
+
+        values.put("arrival_confirmed",
+                state.arrivalConfirmed ? 1 : 0);
+
+        values.put("passage_pending",
+                state.passagePending ? 1 : 0);
+
+        values.put("low_speed_start_time",
+                state.lowSpeedStartTime);
+
+        values.put("arrival_time", state.arrivalTime);
+        values.put("moving_start_time", state.movingStartTime);
+        values.put("last_sample_time", state.lastSampleTime);
+
+        values.put("current_station_index",
+                state.currentStationIndex);
+
+        long result = db.insertWithOnConflict(
+                TABLE_DETECTOR_STATE,
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE
+        );
+
+        return result != -1;
+    }
+
+    /**
+     * Retrieves saved detector state for a journey.
+     * Returns null when no state has been saved.
+     */
+    public StationDetector.State getDetectorState(
+            long journeyId) {
+
+        if (journeyId <= 0) {
+            return null;
+        }
+
+        Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT destination_index, origin_index, " +
+                "next_station_index, direction, " +
+                "origin_detected, origin_departure_confirmed, " +
+                "route_completed, origin_readings, " +
+                "origin_first_time, inside_station_zone, " +
+                "arrival_confirmed, passage_pending, " +
+                "low_speed_start_time, arrival_time, " +
+                "moving_start_time, last_sample_time, " +
+                "current_station_index " +
+                "FROM detector_state WHERE journey_id=?",
+                new String[]{String.valueOf(journeyId)}
+        );
+
+        try {
+
+            if (!cursor.moveToFirst()) {
+                return null;
+            }
+
+            StationDetector.State state =
+                    new StationDetector.State();
+
+            state.destinationIndex = cursor.getInt(0);
+            state.originIndex = cursor.getInt(1);
+            state.nextStationIndex = cursor.getInt(2);
+            state.direction = cursor.getInt(3);
+
+            state.originDetected = cursor.getInt(4) == 1;
+            state.originDepartureConfirmed =
+                    cursor.getInt(5) == 1;
+
+            state.routeCompleted = cursor.getInt(6) == 1;
+
+            state.originReadings = cursor.getInt(7);
+            state.originFirstTime = cursor.getLong(8);
+
+            state.insideStationZone = cursor.getInt(9) == 1;
+            state.arrivalConfirmed = cursor.getInt(10) == 1;
+            state.passagePending = cursor.getInt(11) == 1;
+
+            state.lowSpeedStartTime = cursor.getLong(12);
+            state.arrivalTime = cursor.getLong(13);
+            state.movingStartTime = cursor.getLong(14);
+            state.lastSampleTime = cursor.getLong(15);
+
+            state.currentStationIndex = cursor.getInt(16);
+
+            return state;
+
+        } finally {
+            cursor.close();
+        }
+    }
+
+    /**
+     * Removes saved detector state when no longer needed.
+     */
+    public boolean deleteDetectorState(long journeyId) {
+
+        if (journeyId <= 0) {
+            return false;
+        }
+
+        int deleted = getWritableDatabase().delete(
+                TABLE_DETECTOR_STATE,
+                "journey_id=?",
+                new String[]{String.valueOf(journeyId)}
+        );
+
+        return deleted > 0;
+    }
+
+    // -------------------------------------------------
+    // STATION EVENTS
+    // -------------------------------------------------
 
     public long addStationEvent(
             long journeyId,
@@ -226,7 +453,6 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
 
         values.put("departure_time", departureTime);
-
         values.put(
                 "waiting_millis",
                 departureTime - arrivalTime
@@ -248,6 +474,10 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         return updated > 0;
     }
 
+    // -------------------------------------------------
+    // PRIVATE STOP REASONS
+    // -------------------------------------------------
+
     public long getLatestUnnotedArrivalId(long journeyId) {
 
         if (journeyId <= 0) {
@@ -260,19 +490,15 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
                 "AND event_type='STOP ARRIVAL' " +
                 "AND (private_reason IS NULL OR private_reason='') " +
                 "ORDER BY event_time DESC LIMIT 1",
-                new String[]{
-                        String.valueOf(journeyId)
-                }
+                new String[]{String.valueOf(journeyId)}
         );
 
         long id = -1;
 
         try {
-
             if (cursor.moveToFirst()) {
                 id = cursor.getLong(0);
             }
-
         } finally {
             cursor.close();
         }
@@ -292,20 +518,21 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         }
 
         ContentValues values = new ContentValues();
-
         values.put("private_reason", reason.trim());
 
         int updated = getWritableDatabase().update(
                 TABLE_EVENTS,
                 values,
                 "id=?",
-                new String[]{
-                        String.valueOf(eventId)
-                }
+                new String[]{String.valueOf(eventId)}
         );
 
         return updated > 0;
     }
+
+    // -------------------------------------------------
+    // JOURNEY COMPLETION
+    // -------------------------------------------------
 
     public boolean finishJourney(
             long journeyId,
@@ -333,6 +560,10 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
         return updated > 0;
     }
 
+    // -------------------------------------------------
+    // JOURNEY HISTORY
+    // -------------------------------------------------
+
     public Cursor getJourneyHistory() {
 
         return getReadableDatabase().rawQuery(
@@ -352,9 +583,7 @@ public class JourneyDatabaseHelper extends SQLiteOpenHelper {
                 "FROM station_events " +
                 "WHERE journey_id=? " +
                 "ORDER BY event_time ASC, id ASC",
-                new String[]{
-                        String.valueOf(journeyId)
-                }
+                new String[]{String.valueOf(journeyId)}
         );
     }
 
