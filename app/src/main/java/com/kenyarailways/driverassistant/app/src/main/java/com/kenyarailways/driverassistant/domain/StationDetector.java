@@ -38,6 +38,36 @@ public class StationDetector {
         }
     }
 
+    /*
+     * Complete detector state.
+     * This can be saved locally and restored after an app restart.
+     */
+    public static class State {
+
+        public int destinationIndex = -1;
+        public int originIndex = -1;
+        public int nextStationIndex = -1;
+        public int direction = 0;
+
+        public boolean originDetected;
+        public boolean originDepartureConfirmed;
+        public boolean routeCompleted;
+
+        public int originReadings;
+        public long originFirstTime;
+
+        public boolean insideStationZone;
+        public boolean arrivalConfirmed;
+        public boolean passagePending;
+
+        public long lowSpeedStartTime;
+        public long arrivalTime;
+        public long movingStartTime;
+        public long lastSampleTime;
+
+        public int currentStationIndex = -1;
+    }
+
     private static final double ORIGIN_RADIUS_M = 500.0;
     private static final double STATION_RADIUS_M = 100.0;
     private static final double DEPARTURE_DISTANCE_M = 150.0;
@@ -88,7 +118,6 @@ public class StationDetector {
         }
 
         destinationIndex = index;
-
         resetDetection();
     }
 
@@ -102,6 +131,144 @@ public class StationDetector {
 
     public int getOriginIndex() {
         return originIndex;
+    }
+
+    public int getDestinationIndex() {
+        return destinationIndex;
+    }
+
+    public int getDirection() {
+        return direction;
+    }
+
+    /*
+     * Create a snapshot of the current detector state.
+     * MainActivity can save this snapshot in SharedPreferences.
+     */
+    public State saveState() {
+
+        State state = new State();
+
+        state.destinationIndex = destinationIndex;
+        state.originIndex = originIndex;
+        state.nextStationIndex = nextStationIndex;
+        state.direction = direction;
+
+        state.originDetected = originDetected;
+        state.originDepartureConfirmed = originDepartureConfirmed;
+        state.routeCompleted = routeCompleted;
+
+        state.originReadings = originReadings;
+        state.originFirstTime = originFirstTime;
+
+        state.insideStationZone = insideStationZone;
+        state.arrivalConfirmed = arrivalConfirmed;
+        state.passagePending = passagePending;
+
+        state.lowSpeedStartTime = lowSpeedStartTime;
+        state.arrivalTime = arrivalTime;
+        state.movingStartTime = movingStartTime;
+        state.lastSampleTime = lastSampleTime;
+
+        if (currentStation != null) {
+            state.currentStationIndex =
+                    stations.indexOf(currentStation);
+        }
+
+        return state;
+    }
+
+    /*
+     * Restore a previously saved detector state.
+     * This method deliberately does not call resetDetection().
+     */
+    public boolean restoreState(State state) {
+
+        if (state == null) {
+            return false;
+        }
+
+        if (state.destinationIndex < 0 ||
+                state.destinationIndex >= stations.size()) {
+            return false;
+        }
+
+        if (state.originIndex < -1 ||
+                state.originIndex >= stations.size()) {
+            return false;
+        }
+
+        if (state.nextStationIndex < -1 ||
+                state.nextStationIndex >= stations.size()) {
+            return false;
+        }
+
+        if (state.currentStationIndex < -1 ||
+                state.currentStationIndex >= stations.size()) {
+            return false;
+        }
+
+        if (state.originDetected &&
+                state.originIndex < 0) {
+            return false;
+        }
+
+        if (state.originDetected &&
+                state.direction != 1 &&
+                state.direction != -1) {
+            return false;
+        }
+
+        if (state.originDetected) {
+
+            int expectedDirection =
+                    state.destinationIndex > state.originIndex
+                            ? 1 : -1;
+
+            if (state.direction != expectedDirection) {
+                return false;
+            }
+        }
+
+        if (state.routeCompleted &&
+                state.nextStationIndex != -1) {
+            return false;
+        }
+
+        if (!state.routeCompleted &&
+                state.originDepartureConfirmed &&
+                state.nextStationIndex < 0) {
+            return false;
+        }
+
+        destinationIndex = state.destinationIndex;
+        originIndex = state.originIndex;
+        nextStationIndex = state.nextStationIndex;
+        direction = state.direction;
+
+        originDetected = state.originDetected;
+        originDepartureConfirmed =
+                state.originDepartureConfirmed;
+        routeCompleted = state.routeCompleted;
+
+        originReadings = Math.max(0, state.originReadings);
+        originFirstTime = state.originFirstTime;
+
+        insideStationZone = state.insideStationZone;
+        arrivalConfirmed = state.arrivalConfirmed;
+        passagePending = state.passagePending;
+
+        lowSpeedStartTime = state.lowSpeedStartTime;
+        arrivalTime = state.arrivalTime;
+        movingStartTime = state.movingStartTime;
+        lastSampleTime = state.lastSampleTime;
+
+        currentStation =
+                state.currentStationIndex >= 0
+                        ? stations.get(state.currentStationIndex)
+                        : null;
+
+        return true;
     }
 
     public void resetDetection() {
@@ -292,16 +459,13 @@ public class StationDetector {
                 movingStartTime = time;
             }
 
-            if (time - movingStartTime >= DEPARTURE_CONFIRM_MS) {
+            if (time - movingStartTime >=
+                    DEPARTURE_CONFIRM_MS) {
 
                 originDepartureConfirmed = true;
 
                 nextStationIndex =
                         originIndex + direction;
-
-                if (nextStationIndex == destinationIndex) {
-                    // The destination is still monitored normally.
-                }
 
                 resetStationState();
 
@@ -434,6 +598,8 @@ public class StationDetector {
 
                     int departedIndex = nextStationIndex;
 
+                    long savedArrivalTime = arrivalTime;
+
                     nextStationIndex += direction;
 
                     resetStationState();
@@ -450,7 +616,7 @@ public class StationDetector {
                             station,
                             departedIndex,
                             distance,
-                            arrivalTime,
+                            savedArrivalTime,
                             "Departure confirmed"
                     );
 
