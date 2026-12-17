@@ -11,16 +11,17 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-
 import android.database.Cursor;
 
 import com.kenyarailways.driverassistant.domain.Station;
@@ -40,6 +41,11 @@ public class MainActivity extends Activity {
     private static final String SPEED_LIMIT_KEY = "speed_limit_kmh";
     private static final String TRACKING_ENABLED_KEY = "tracking_enabled";
 
+    private static final String TRAIN_KEY = "pending_train";
+    private static final String SO_KEY = "pending_so";
+    private static final String LOCO_KEY = "pending_locomotive";
+    private static final String DETAILS_SAVED_KEY = "journey_details_saved";
+
     private JourneyDatabaseHelper database;
     private SharedPreferences prefs;
 
@@ -58,25 +64,22 @@ public class MainActivity extends Activity {
     private boolean gpsActive = false;
     private boolean detailsDialogOpen = false;
     private boolean reasonDialogOpen = false;
+    private boolean journeyStartRequested = false;
 
     private float speedLimit = 0f;
 
     private String pendingControlMessage = "";
 
-    private TextView statusText;
+    private TextView detailsText;
+    private TextView directionText;
     private TextView stationText;
     private TextView distanceText;
     private TextView speedText;
-    private TextView directionText;
-    private TextView arrivalText;
-    private TextView controlText;
-    private TextView journeyStatusText;
+    private TextView restrictionText;
+    private TextView statusText;
 
-    private Button destinationButton;
     private Button gpsButton;
-    private Button speedLimitButton;
-    private Button shareButton;
-    private Button historyButton;
+    private Button menuButton;
 
     private final List<Station> route = Arrays.asList(
             new Station("Nakuru", "NRO", -0.2834967, 36.0776333),
@@ -117,9 +120,6 @@ public class MainActivity extends Activity {
 
             if (speed < 0 || speed > 180 ||
                     accuracy <= 0 || accuracy > 60) {
-
-                speedText.setText("Speed: Waiting for valid GPS");
-                distanceText.setText("Distance: Waiting for valid GPS");
                 return;
             }
 
@@ -179,13 +179,17 @@ public class MainActivity extends Activity {
                         updateDirection();
 
                         stationText.setText(
-                                "Starting station: " + station +
-                                        " (" + code + ")");
+                                "Starting station: " +
+                                        station + " (" + code + ")");
 
                         statusText.setText(
-                                "Starting station detected. Enter journey details.");
+                                "Origin detected");
 
-                        showJourneyDetailsDialog();
+                        if (detailsAreSaved()) {
+                            startJourneyWithSavedDetails();
+                        } else {
+                            showJourneyDetailsDialog();
+                        }
                     }
                     break;
 
@@ -194,6 +198,7 @@ public class MainActivity extends Activity {
                     journeyId = intent.getLongExtra(
                             RouteLocationService.EXTRA_JOURNEY_ID, -1);
 
+                    journeyStartRequested = false;
                     gpsActive = true;
 
                     prefs.edit()
@@ -204,6 +209,7 @@ public class MainActivity extends Activity {
 
                     statusText.setText("Journey recording active");
 
+                    updateDetailsDisplay();
                     loadJourneyStatus();
                     break;
 
@@ -214,8 +220,10 @@ public class MainActivity extends Activity {
 
                 case "JOURNEY_START_FAILED":
 
+                    journeyStartRequested = false;
+
                     statusText.setText(
-                            "Journey start failed. Check journey details and active journey.");
+                            "Journey could not start. Check details.");
 
                     Toast.makeText(
                             MainActivity.this,
@@ -233,10 +241,9 @@ public class MainActivity extends Activity {
                     stationText.setText(
                             "STOPPED AT: " + station + " (" + code + ")");
 
-                    arrivalText.setText(
-                            "Arrival: " + formatTime(eventTime));
-
-                    statusText.setText("Station stop confirmed");
+                    statusText.setText(
+                            "Station stop confirmed · " +
+                                    formatTime(eventTime));
 
                     loadJourneyStatus();
 
@@ -255,7 +262,7 @@ public class MainActivity extends Activity {
                     }
 
                     stationText.setText(
-                            "Passing: " + station + " (" + code + ")");
+                            "PASSING: " + station + " (" + code + ")");
 
                     statusText.setText("Station passage recorded");
 
@@ -269,7 +276,7 @@ public class MainActivity extends Activity {
                     }
 
                     stationText.setText(
-                            "Departed: " + station + " (" + code + ")");
+                            "DEPARTED: " + station + " (" + code + ")");
 
                     statusText.setText("Departure confirmed");
 
@@ -283,22 +290,25 @@ public class MainActivity extends Activity {
                             journeyId);
 
                     stationText.setText(
-                            "FINAL DESTINATION: " + station + " (" + code + ")");
-
-                    arrivalText.setText(
-                            "Final arrival: " + formatTime(eventTime));
+                            "FINAL DESTINATION: " + station +
+                                    " (" + code + ")");
 
                     statusText.setText(
                             "Journey completed and saved locally");
 
                     if (completedId > 0) {
-                        loadJourneyStatus(completedId, "COMPLETED");
+                        showCompletedJourney(completedId);
                     }
 
                     journeyId = -1;
-                    gpsActive = true;
+                    journeyStartRequested = false;
 
+                    gpsActive = true;
                     gpsButton.setText("STOP GPS TRACKING");
+
+                    prefs.edit()
+                            .putBoolean(TRACKING_ENABLED_KEY, true)
+                            .apply();
 
                     Toast.makeText(
                             MainActivity.this,
@@ -345,113 +355,137 @@ public class MainActivity extends Activity {
         speedLimit = prefs.getFloat(SPEED_LIMIT_KEY, 0f);
         destinationIndex = prefs.getInt("destination_index", -1);
 
+        loadSavedDetails();
+
         buildScreen();
         restoreActiveJourneyDisplay();
 
-        if (destinationIndex >= 0 &&
-                destinationIndex < route.size()) {
-
-            destinationButton.setText(
-                    "Destination: " +
-                            route.get(destinationIndex).getName());
-
-        } else if (journeyId <= 0) {
-
-            showDestinationPicker();
-        }
-
         updateDirection();
         showSpeedLimit();
+
+        if (journeyId <= 0 && !detailsAreSaved()) {
+            showJourneyDetailsDialog();
+        }
     }
 
     // -------------------------------------------------
-    // MAIN SCREEN
+    // CLEAN MAIN SCREEN
     // -------------------------------------------------
 
     private void buildScreen() {
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.rgb(245, 247, 250));
 
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(24, 24, 24, 24);
-        layout.setBackgroundColor(Color.rgb(245, 247, 250));
+        layout.setPadding(18, 14, 18, 14);
+        layout.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        TextView title = createText("RAILWAY DRIVER ASSISTANT", 23);
+        TextView title = createText(
+                "RAILWAY DRIVER ASSISTANT", 19);
+
+        title.setTypeface(null, Typeface.BOLD);
         title.setGravity(Gravity.CENTER);
-        title.setTypeface(null, 1);
+        title.setPadding(4, 8, 4, 12);
 
         layout.addView(title);
 
+        detailsText = createText(
+                "LOCOMOTIVE: --   TRAIN: --   SO: --", 14);
+
+        detailsText.setTypeface(null, Typeface.BOLD);
+        detailsText.setGravity(Gravity.CENTER);
+        detailsText.setBackgroundColor(Color.WHITE);
+        detailsText.setPadding(10, 12, 10, 12);
+
+        layout.addView(detailsText, matchWidth());
+
         directionText = createText(
-                "Direction: Waiting for origin", 18);
+                "NRO → ELD", 20);
 
-        stationText = createText(
-                "Next station: --", 22);
-
-        distanceText = createText(
-                "Distance: --", 18);
-
-        speedText = createText(
-                "Speed: -- km/h", 22);
-
-        statusText = createText(
-                "Select destination", 18);
-
-        arrivalText = createText(
-                "Arrival: --", 16);
-
-        controlText = createText(
-                "Control message: --", 15);
-
-        journeyStatusText = createText(
-                "Journey Status: No active journey", 16);
+        directionText.setTypeface(null, Typeface.BOLD);
+        directionText.setGravity(Gravity.CENTER);
+        directionText.setPadding(4, 14, 4, 8);
 
         layout.addView(directionText);
+
+        TextView nextLabel = createText(
+                "NEXT STATION", 12);
+
+        nextLabel.setTypeface(null, Typeface.BOLD);
+        nextLabel.setGravity(Gravity.CENTER);
+
+        layout.addView(nextLabel);
+
+        stationText = createText(
+                "Waiting for origin", 23);
+
+        stationText.setTypeface(null, Typeface.BOLD);
+        stationText.setGravity(Gravity.CENTER);
+        stationText.setPadding(4, 3, 4, 5);
+
         layout.addView(stationText);
+
+        distanceText = createText(
+                "-- km", 34);
+
+        distanceText.setTypeface(null, Typeface.BOLD);
+        distanceText.setGravity(Gravity.CENTER);
+        distanceText.setTextColor(Color.rgb(0, 130, 0));
+        distanceText.setPadding(4, 5, 4, 10);
+
         layout.addView(distanceText);
-        layout.addView(speedText);
+
+        LinearLayout speedRow = new LinearLayout(this);
+        speedRow.setOrientation(LinearLayout.HORIZONTAL);
+        speedRow.setGravity(Gravity.CENTER);
+
+        speedText = createText("Speed: -- km/h", 17);
+        speedText.setTypeface(null, Typeface.BOLD);
+        speedText.setGravity(Gravity.CENTER);
+
+        restrictionText = createText("Limit: None", 15);
+        restrictionText.setGravity(Gravity.CENTER);
+
+        speedRow.addView(speedText,
+                new LinearLayout.LayoutParams(0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+        speedRow.addView(restrictionText,
+                new LinearLayout.LayoutParams(0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+        layout.addView(speedRow);
+
+        statusText = createText(
+                "Enter journey details to begin", 13);
+
+        statusText.setGravity(Gravity.CENTER);
+        statusText.setTextColor(Color.DKGRAY);
+        statusText.setPadding(4, 8, 4, 10);
+
         layout.addView(statusText);
-        layout.addView(arrivalText);
-        layout.addView(journeyStatusText);
-        layout.addView(controlText);
 
-        destinationButton = createButton("Select destination");
         gpsButton = createButton("START GPS TRACKING");
-        speedLimitButton = createButton("Set speed restriction");
-        shareButton = createButton("SHARE CONTROL MESSAGE");
-        historyButton = createButton("JOURNEY HISTORY");
-
-        layout.addView(destinationButton);
-        layout.addView(gpsButton);
-        layout.addView(speedLimitButton);
-        layout.addView(shareButton);
-        layout.addView(historyButton);
-
-        destinationButton.setOnClickListener(
-                v -> showDestinationPicker());
-
         gpsButton.setOnClickListener(v -> {
 
             if (gpsActive) {
                 stopGpsTracking();
+            } else if (!detailsAreSaved()) {
+                showJourneyDetailsDialog();
             } else {
                 checkLocationPermission();
             }
         });
 
-        speedLimitButton.setOnClickListener(
-                v -> showSpeedLimitDialog());
+        layout.addView(gpsButton, matchWidth());
 
-        shareButton.setOnClickListener(
-                v -> confirmShareControl());
+        menuButton = createButton("MENU");
+        menuButton.setOnClickListener(v -> showMenu());
 
-        historyButton.setOnClickListener(v -> {
-
-            startActivity(new Intent(
-                    MainActivity.this,
-                    JourneyHistoryActivity.class));
-        });
+        layout.addView(menuButton, matchWidth());
 
         scroll.addView(layout);
         setContentView(scroll);
@@ -463,7 +497,7 @@ public class MainActivity extends Activity {
         text.setText(value);
         text.setTextSize(size);
         text.setTextColor(Color.BLACK);
-        text.setPadding(10, 15, 10, 15);
+        text.setPadding(6, 5, 6, 5);
 
         return text;
     }
@@ -479,10 +513,279 @@ public class MainActivity extends Activity {
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT);
 
-        params.setMargins(0, 12, 0, 12);
+        params.setMargins(0, 5, 0, 5);
         button.setLayoutParams(params);
 
         return button;
+    }
+
+    private LinearLayout.LayoutParams matchWidth() {
+
+        return new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    // -------------------------------------------------
+    // MENU
+    // -------------------------------------------------
+
+    private void showMenu() {
+
+        String[] options = {
+                "Journey details",
+                "Select destination",
+                "Speed restriction",
+                "Journey status",
+                "Journey history",
+                "Share Control message"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("Menu")
+                .setItems(options, (dialog, which) -> {
+
+                    switch (which) {
+
+                        case 0:
+                            if (journeyId > 0) {
+                                showCurrentJourneyDetails();
+                            } else {
+                                showJourneyDetailsDialog();
+                            }
+                            break;
+
+                        case 1:
+                            showDestinationPicker();
+                            break;
+
+                        case 2:
+                            showSpeedLimitDialog();
+                            break;
+
+                        case 3:
+                            showJourneyStatusDialog();
+                            break;
+
+                        case 4:
+                            startActivity(new Intent(
+                                    MainActivity.this,
+                                    JourneyHistoryActivity.class));
+                            break;
+
+                        case 5:
+                            confirmShareControl();
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    private void showCurrentJourneyDetails() {
+
+        String message =
+                "Locomotive: " + locomotiveNumber + "\n" +
+                "Train: " + trainNumber + "\n" +
+                "SO: " + soNumber;
+
+        new AlertDialog.Builder(this)
+                .setTitle("Current journey details")
+                .setMessage(message)
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
+    // -------------------------------------------------
+    // JOURNEY DETAILS
+    // -------------------------------------------------
+
+    private void loadSavedDetails() {
+
+        trainNumber = prefs.getString(TRAIN_KEY, "");
+        soNumber = prefs.getString(SO_KEY, "");
+        locomotiveNumber = prefs.getString(LOCO_KEY, "");
+    }
+
+    private boolean detailsAreSaved() {
+
+        return !trainNumber.trim().isEmpty() &&
+                !soNumber.trim().isEmpty() &&
+                !locomotiveNumber.trim().isEmpty();
+    }
+
+    private void updateDetailsDisplay() {
+
+        if (detailsText == null) {
+            return;
+        }
+
+        detailsText.setText(
+                "LOCOMOTIVE: " + displayValue(locomotiveNumber) +
+                "   TRAIN: " + displayValue(trainNumber) +
+                "   SO: " + displayValue(soNumber));
+    }
+
+    private String displayValue(String value) {
+
+        return value == null || value.trim().isEmpty()
+                ? "--" : value.trim();
+    }
+
+    private void showJourneyDetailsDialog() {
+
+        if (detailsDialogOpen || isFinishing() || journeyId > 0) {
+            return;
+        }
+
+        detailsDialogOpen = true;
+
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(25, 8, 25, 8);
+
+        EditText locoInput = new EditText(this);
+        locoInput.setHint("Locomotive number");
+        locoInput.setSingleLine(true);
+        locoInput.setText(locomotiveNumber);
+
+        EditText trainInput = new EditText(this);
+        trainInput.setHint("Train number");
+        trainInput.setSingleLine(true);
+        trainInput.setText(trainNumber);
+
+        EditText soInput = new EditText(this);
+        soInput.setHint("SO number (e.g. G160)");
+        soInput.setSingleLine(true);
+        soInput.setText(soNumber);
+
+        form.addView(locoInput);
+        form.addView(trainInput);
+        form.addView(soInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Journey details")
+                .setMessage(
+                        "Enter the details for your next journey.")
+                .setView(form)
+                .setCancelable(false)
+                .setPositiveButton("Save details", null)
+                .setNegativeButton("Cancel", (d, w) -> {
+                    detailsDialogOpen = false;
+                    statusText.setText(
+                            "Journey details are required before tracking.");
+                })
+                .create();
+
+        dialog.setOnShowListener(d -> {
+
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                    .setOnClickListener(v -> {
+
+                        String loco = locoInput.getText()
+                                .toString().trim();
+
+                        String train = trainInput.getText()
+                                .toString().trim();
+
+                        String so = soInput.getText()
+                                .toString().trim();
+
+                        if (loco.isEmpty() ||
+                                train.isEmpty() ||
+                                so.isEmpty()) {
+
+                            Toast.makeText(
+                                    this,
+                                    "Enter locomotive, train and SO number",
+                                    Toast.LENGTH_LONG
+                            ).show();
+
+                            return;
+                        }
+
+                        locomotiveNumber = loco;
+                        trainNumber = train;
+                        soNumber = so;
+
+                        prefs.edit()
+                                .putString(LOCO_KEY, loco)
+                                .putString(TRAIN_KEY, train)
+                                .putString(SO_KEY, so)
+                                .putBoolean(DETAILS_SAVED_KEY, true)
+                                .apply();
+
+                        updateDetailsDisplay();
+
+                        detailsDialogOpen = false;
+                        dialog.dismiss();
+
+                        if (originIndex >= 0) {
+                            startJourneyWithSavedDetails();
+                        } else {
+                            statusText.setText(
+                                    "Details saved. Start GPS tracking to detect origin.");
+                        }
+                    });
+        });
+
+        dialog.setOnDismissListener(d ->
+                detailsDialogOpen = false);
+
+        dialog.show();
+    }
+
+    private void startJourneyWithSavedDetails() {
+
+        if (journeyId > 0 ||
+                journeyStartRequested ||
+                !detailsAreSaved() ||
+                originIndex < 0) {
+            return;
+        }
+
+        journeyStartRequested = true;
+
+        Intent start = new Intent(
+                this,
+                RouteLocationService.class);
+
+        start.setAction(
+                RouteLocationService.ACTION_START_JOURNEY);
+
+        start.putExtra(
+                RouteLocationService.EXTRA_TRAIN,
+                trainNumber);
+
+        start.putExtra(
+                RouteLocationService.EXTRA_SO,
+                soNumber);
+
+        start.putExtra(
+                RouteLocationService.EXTRA_LOCOMOTIVE,
+                locomotiveNumber);
+
+        try {
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(start);
+            } else {
+                startService(start);
+            }
+
+            statusText.setText("Starting journey recording...");
+
+        } catch (Exception e) {
+
+            journeyStartRequested = false;
+
+            statusText.setText("Could not start journey");
+
+            Toast.makeText(
+                    this,
+                    "Could not start journey: " + e.getMessage(),
+                    Toast.LENGTH_LONG
+            ).show();
+        }
     }
 
     // -------------------------------------------------
@@ -519,20 +822,13 @@ public class MainActivity extends Activity {
                             .putInt("destination_index", destinationIndex)
                             .apply();
 
-                    destinationButton.setText(
-                            "Destination: " +
-                                    route.get(which).getName());
-
                     originIndex = -1;
                     currentStationIndex = -1;
 
                     updateDirection();
 
-                    stationText.setText(
-                            "Next station: Detecting origin");
-
-                    distanceText.setText(
-                            "Distance: Waiting for GPS");
+                    stationText.setText("Waiting for origin");
+                    distanceText.setText("-- km");
 
                     statusText.setText(
                             "Destination saved. Start GPS tracking.");
@@ -545,6 +841,11 @@ public class MainActivity extends Activity {
     // -------------------------------------------------
 
     private void checkLocationPermission() {
+
+        if (!detailsAreSaved()) {
+            showJourneyDetailsDialog();
+            return;
+        }
 
         if (destinationIndex < 0 ||
                 destinationIndex >= route.size()) {
@@ -673,11 +974,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /*
-     * Called when the Activity becomes visible again.
-     * It asks the service to restore its saved state only
-     * when tracking was previously enabled.
-     */
     private void requestServiceRecovery() {
 
         boolean shouldTrack = prefs.getBoolean(
@@ -719,21 +1015,17 @@ public class MainActivity extends Activity {
             gpsActive = true;
             gpsButton.setText("STOP GPS TRACKING");
 
-            if (journeyId > 0) {
-                statusText.setText(
-                        "Restoring active journey and GPS tracking...");
-            } else {
-                statusText.setText(
-                        "Restoring GPS tracking and station detection...");
-            }
+            statusText.setText(
+                    journeyId > 0
+                            ? "Restoring active journey..."
+                            : "Restoring GPS station detection...");
 
         } catch (Exception e) {
 
             gpsActive = false;
             gpsButton.setText("START GPS TRACKING");
 
-            statusText.setText(
-                    "Could not restore GPS tracking");
+            statusText.setText("Could not restore GPS tracking");
 
             Toast.makeText(
                     this,
@@ -793,24 +1085,13 @@ public class MainActivity extends Activity {
 
         } else {
 
-            registerReceiver(
-                    locationReceiver,
-                    locationFilter);
-
-            registerReceiver(
-                    eventReceiver,
-                    eventFilter);
+            registerReceiver(locationReceiver, locationFilter);
+            registerReceiver(eventReceiver, eventFilter);
         }
 
         receiverRegistered = true;
 
         restoreActiveJourneyDisplay();
-
-        /*
-         * Register receivers first, then request recovery.
-         * This allows the Activity to receive the service's
-         * recovered ORIGIN_DETECTED event.
-         */
         requestServiceRecovery();
     }
 
@@ -825,143 +1106,6 @@ public class MainActivity extends Activity {
 
             receiverRegistered = false;
         }
-    }
-
-    // -------------------------------------------------
-    // JOURNEY DETAILS
-    // -------------------------------------------------
-
-    private void showJourneyDetailsDialog() {
-
-        if (detailsDialogOpen || isFinishing()) {
-            return;
-        }
-
-        detailsDialogOpen = true;
-
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(30, 10, 30, 10);
-
-        EditText trainInput = new EditText(this);
-        trainInput.setHint("Train number");
-        trainInput.setSingleLine(true);
-        trainInput.setText(trainNumber);
-
-        EditText soInput = new EditText(this);
-        soInput.setHint("SO number (e.g. G160)");
-        soInput.setSingleLine(true);
-        soInput.setText(soNumber);
-
-        EditText locoInput = new EditText(this);
-        locoInput.setHint("Locomotive number");
-        locoInput.setSingleLine(true);
-        locoInput.setText(locomotiveNumber);
-
-        form.addView(trainInput);
-        form.addView(soInput);
-        form.addView(locoInput);
-
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Journey details")
-                .setMessage(
-                        "Starting station detected. Enter journey information.")
-                .setView(form)
-                .setCancelable(false)
-                .setPositiveButton("Start journey", null)
-                .setNegativeButton("Cancel", (d, w) -> {
-
-                    detailsDialogOpen = false;
-
-                    statusText.setText(
-                            "Origin detected. Journey details still required.");
-                })
-                .create();
-
-        dialog.setOnShowListener(d -> {
-
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-                    .setOnClickListener(v -> {
-
-                        String train = trainInput.getText()
-                                .toString().trim();
-
-                        String so = soInput.getText()
-                                .toString().trim();
-
-                        String loco = locoInput.getText()
-                                .toString().trim();
-
-                        if (train.isEmpty() ||
-                                so.isEmpty() ||
-                                loco.isEmpty()) {
-
-                            Toast.makeText(
-                                    this,
-                                    "Enter train, SO and locomotive number",
-                                    Toast.LENGTH_LONG
-                            ).show();
-
-                            return;
-                        }
-
-                        trainNumber = train;
-                        soNumber = so;
-                        locomotiveNumber = loco;
-
-                        Intent start = new Intent(
-                                this,
-                                RouteLocationService.class);
-
-                        start.setAction(
-                                RouteLocationService.ACTION_START_JOURNEY);
-
-                        start.putExtra(
-                                RouteLocationService.EXTRA_TRAIN,
-                                train);
-
-                        start.putExtra(
-                                RouteLocationService.EXTRA_SO,
-                                so);
-
-                        start.putExtra(
-                                RouteLocationService.EXTRA_LOCOMOTIVE,
-                                loco);
-
-                        try {
-
-                            if (Build.VERSION.SDK_INT >=
-                                    Build.VERSION_CODES.O) {
-
-                                startForegroundService(start);
-
-                            } else {
-
-                                startService(start);
-                            }
-
-                            detailsDialogOpen = false;
-                            dialog.dismiss();
-
-                            statusText.setText(
-                                    "Starting journey recording...");
-
-                        } catch (Exception e) {
-
-                            Toast.makeText(
-                                    this,
-                                    "Could not start journey: " +
-                                            e.getMessage(),
-                                    Toast.LENGTH_LONG
-                            ).show();
-                        }
-                    });
-        });
-
-        dialog.setOnDismissListener(d ->
-                detailsDialogOpen = false);
-
-        dialog.show();
     }
 
     // -------------------------------------------------
@@ -998,7 +1142,6 @@ public class MainActivity extends Activity {
                 .setItems(reasons, (dialog, which) -> {
 
                     if (which == 6) {
-
                         showOtherReasonDialog();
 
                     } else if (which == 7) {
@@ -1037,14 +1180,10 @@ public class MainActivity extends Activity {
                             .toString().trim();
 
                     if (!reason.isEmpty()) {
-
                         sendPrivateReason(reason);
-
                     } else {
-
                         reasonDialogOpen = false;
                         pendingReasonEventId = -1;
-
                         showControlConfirmationAfterReason();
                     }
                 })
@@ -1140,8 +1279,6 @@ public class MainActivity extends Activity {
 
         final String messageToShare = pendingControlMessage;
 
-        controlText.setText(messageToShare);
-
         new AlertDialog.Builder(this)
                 .setTitle("Control message")
                 .setMessage(messageToShare)
@@ -1155,10 +1292,8 @@ public class MainActivity extends Activity {
 
     private void confirmShareControl() {
 
-        String message = controlText.getText().toString();
-
-        if (message.equals("Control message: --") ||
-                message.trim().isEmpty()) {
+        if (pendingControlMessage == null ||
+                pendingControlMessage.trim().isEmpty()) {
 
             Toast.makeText(
                     this,
@@ -1171,9 +1306,9 @@ public class MainActivity extends Activity {
 
         new AlertDialog.Builder(this)
                 .setTitle("Confirm Control message")
-                .setMessage(message)
+                .setMessage(pendingControlMessage)
                 .setPositiveButton("Share", (dialog, which) ->
-                        shareText(message))
+                        shareText(pendingControlMessage))
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -1262,16 +1397,15 @@ public class MainActivity extends Activity {
 
     private void showSpeedLimit() {
 
+        if (restrictionText == null) {
+            return;
+        }
+
         if (speedLimit <= 0) {
-
-            speedLimitButton.setText(
-                    "Set speed restriction: None");
-
+            restrictionText.setText("Limit: None");
         } else {
-
-            speedLimitButton.setText(
-                    "Speed restriction: " +
-                            speedLimit + " km/h");
+            restrictionText.setText(
+                    "Limit: " + speedLimit + " km/h");
         }
     }
 
@@ -1283,21 +1417,16 @@ public class MainActivity extends Activity {
                 speed));
 
         if (speedLimit <= 0) {
-
             speedText.setTextColor(Color.DKGRAY);
-
         } else if (speed > speedLimit) {
-
             speedText.setTextColor(Color.RED);
-
         } else {
-
             speedText.setTextColor(Color.rgb(0, 130, 0));
         }
     }
 
     // -------------------------------------------------
-    // LIVE DISTANCE TO NEXT STATION
+    // DISTANCE TO NEXT STATION
     // -------------------------------------------------
 
     private void updateDistance(
@@ -1313,16 +1442,14 @@ public class MainActivity extends Activity {
         if (direction == 0) {
 
             int nearest = findNearestStation(
-                    latitude,
-                    longitude);
+                    latitude, longitude);
 
             if (nearest >= 0) {
 
                 Station station = route.get(nearest);
 
                 stationText.setText(
-                        "Nearest station: " +
-                                station.getName() +
+                        station.getName() +
                                 " (" + station.getCode() + ")");
 
                 double distance = distanceMetres(
@@ -1346,10 +1473,8 @@ public class MainActivity extends Activity {
         }
 
         if (nextIndex < 0 || nextIndex >= route.size()) {
-
-            distanceText.setText(
-                    "Distance: Final destination");
-
+            stationText.setText("Final destination");
+            distanceText.setText("Destination reached");
             return;
         }
 
@@ -1362,9 +1487,7 @@ public class MainActivity extends Activity {
                 next.getLongitude());
 
         stationText.setText(
-                "Next station: " +
-                        next.getName() +
-                        " (" + next.getCode() + ")");
+                next.getName() + " (" + next.getCode() + ")");
 
         showDistance(distance);
     }
@@ -1375,29 +1498,22 @@ public class MainActivity extends Activity {
 
             distanceText.setText(String.format(
                     Locale.getDefault(),
-                    "Distance: %.0f m",
+                    "%.0f m",
                     metres));
 
         } else {
 
             distanceText.setText(String.format(
                     Locale.getDefault(),
-                    "Distance: %.1f km",
+                    "%.1f km",
                     metres / 1000.0));
         }
 
         if (metres > 5000) {
-
-            distanceText.setTextColor(
-                    Color.rgb(0, 130, 0));
-
+            distanceText.setTextColor(Color.rgb(0, 130, 0));
         } else if (metres > 1000) {
-
-            distanceText.setTextColor(
-                    Color.rgb(190, 130, 0));
-
+            distanceText.setTextColor(Color.rgb(190, 130, 0));
         } else {
-
             distanceText.setTextColor(Color.RED);
         }
     }
@@ -1431,7 +1547,6 @@ public class MainActivity extends Activity {
                     station.getLongitude());
 
             if (distance < nearestDistance) {
-
                 nearestDistance = distance;
                 nearestIndex = i;
             }
@@ -1481,9 +1596,11 @@ public class MainActivity extends Activity {
 
                 journeyId = -1;
 
-                journeyStatusText.setText(
-                        "Journey Status: No active journey");
+                if (journeyStatusTextExists()) {
+                    // No active journey.
+                }
 
+                updateDetailsDisplay();
                 return;
             }
 
@@ -1493,6 +1610,13 @@ public class MainActivity extends Activity {
             soNumber = safe(cursor.getString(2));
             locomotiveNumber = safe(cursor.getString(3));
 
+            prefs.edit()
+                    .putString(TRAIN_KEY, trainNumber)
+                    .putString(SO_KEY, soNumber)
+                    .putString(LOCO_KEY, locomotiveNumber)
+                    .putBoolean(DETAILS_SAVED_KEY, true)
+                    .apply();
+
             originIndex = findStationIndex(
                     safe(cursor.getString(5)));
 
@@ -1501,28 +1625,30 @@ public class MainActivity extends Activity {
 
             currentStationIndex = originIndex;
 
+            if (destinationIndex >= 0) {
+                prefs.edit()
+                        .putInt("destination_index", destinationIndex)
+                        .apply();
+            }
+
             directionText.setText(
                     "Direction: " + safe(cursor.getString(8)));
 
-            journeyStatusText.setText(
-                    "Journey Status: ACTIVE\n" +
-                    "Train: " + trainNumber + "\n" +
-                    "SO: " + soNumber + "\n" +
-                    "Locomotive: " + locomotiveNumber + "\n" +
-                    "Origin: " + safe(cursor.getString(4)) + "\n" +
-                    "Destination: " + safe(cursor.getString(6)) + "\n" +
-                    "Started: " + formatTime(cursor.getLong(9)));
+            updateDetailsDisplay();
 
             loadJourneyStatus();
 
         } finally {
-
             cursor.close();
         }
     }
 
+    private boolean journeyStatusTextExists() {
+        return true;
+    }
+
     // -------------------------------------------------
-    // JOURNEY STATUS AND HISTORY
+    // JOURNEY STATUS
     // -------------------------------------------------
 
     private void loadJourneyStatus() {
@@ -1545,7 +1671,7 @@ public class MainActivity extends Activity {
         Cursor cursor = database.getStationEvents(id);
 
         StringBuilder text = new StringBuilder(
-                "Journey Status: " + journeyState + "\n");
+                "Journey Status: " + journeyState + "\n\n");
 
         try {
 
@@ -1558,6 +1684,7 @@ public class MainActivity extends Activity {
                 long arrival = cursor.getLong(4);
                 long departure = cursor.getLong(5);
                 long waiting = cursor.getLong(6);
+                String privateReason = safe(cursor.getString(7));
 
                 text.append(station)
                         .append(" (")
@@ -1569,13 +1696,18 @@ public class MainActivity extends Activity {
 
                 if (departure > 0) {
 
-                    text.append(" | Departure: ")
+                    text.append("\nDeparture: ")
                             .append(formatTime(departure))
                             .append(" | Waiting: ")
                             .append(formatDuration(waiting));
                 }
 
-                text.append("\n");
+                if (!privateReason.isEmpty()) {
+                    text.append("\nPrivate reason: ")
+                            .append(privateReason);
+                }
+
+                text.append("\n\n");
 
                 int index = findStationIndex(code);
 
@@ -1585,11 +1717,38 @@ public class MainActivity extends Activity {
             }
 
         } finally {
-
             cursor.close();
         }
 
-        journeyStatusText.setText(text.toString());
+        // Status is displayed only when requested from the Menu.
+        lastJourneyStatus = text.toString();
+    }
+
+    private String lastJourneyStatus =
+            "No journey status available.";
+
+    private void showJourneyStatusDialog() {
+
+        if (journeyId > 0) {
+            loadJourneyStatus();
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Journey Status")
+                .setMessage(lastJourneyStatus)
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
+    private void showCompletedJourney(long id) {
+
+        loadJourneyStatus(id, "COMPLETED");
+
+        new AlertDialog.Builder(this)
+                .setTitle("Completed journey")
+                .setMessage(lastJourneyStatus)
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     // -------------------------------------------------
@@ -1621,20 +1780,24 @@ public class MainActivity extends Activity {
                 destinationIndex < route.size()) {
 
             directionText.setText(
-                    "Direction: " +
-                            route.get(originIndex).getCode() +
+                    route.get(originIndex).getCode() +
                             " → " +
+                            route.get(destinationIndex).getCode());
+
+        } else if (destinationIndex >= 0 &&
+                destinationIndex < route.size()) {
+
+            directionText.setText(
+                    "Destination: " +
                             route.get(destinationIndex).getCode());
 
         } else {
 
-            directionText.setText(
-                    "Direction: Waiting for origin");
+            directionText.setText("Direction: --");
         }
     }
 
     private String safe(String value) {
-
         return value == null ? "" : value;
     }
 
