@@ -1,6 +1,7 @@
 
 package com.kenyarailways.driverassistant;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -66,6 +67,8 @@ public class RouteLocationService extends Service
     private static final long GPS_INTERVAL_MS = 2000L;
     private static final float MAX_ACCURACY_M = 60f;
 
+    private static final String PENDING_PREFIX = "pending_detector_";
+
     private LocationManager manager;
     private JourneyDatabaseHelper database;
     private StationDetector detector;
@@ -116,6 +119,8 @@ public class RouteLocationService extends Service
 
         database = new JourneyDatabaseHelper(this);
 
+        detector = new StationDetector(route);
+
         createChannel();
     }
 
@@ -134,6 +139,9 @@ public class RouteLocationService extends Service
 
         startForegroundTrackingNotification();
 
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+
         if (intent != null &&
                 intent.hasExtra(EXTRA_DESTINATION_INDEX)) {
 
@@ -143,10 +151,68 @@ public class RouteLocationService extends Service
                             -1
                     );
 
-            configureDestination(selectedDestination);
+            if (selectedDestination >= 0 &&
+                    selectedDestination < route.size()) {
+
+                prefs.edit()
+                        .putInt(
+                                "destination_index",
+                                selectedDestination
+                        )
+                        .apply();
+
+                destinationIndex = selectedDestination;
+            }
         }
 
+        // Recover an active database journey first.
         restoreActiveJourney();
+
+        // If no active journey exists, recover pending
+        // station detection from local preferences.
+        if (!journeyReady && journeyId <= 0) {
+
+            boolean restoredPending =
+                    restorePendingDetectorState();
+
+            int savedDestination =
+                    prefs.getInt("destination_index", -1);
+
+            if (savedDestination >= 0 &&
+                    savedDestination < route.size()) {
+
+                destinationIndex = savedDestination;
+
+                if (detector.getDestinationIndex()
+                        != savedDestination) {
+
+                    detector.setDestination(savedDestination);
+                    savePendingDetectorState();
+                }
+
+            } else if (!restoredPending) {
+
+                updateNotification(
+                        "Select destination in the app"
+                );
+            }
+
+            if (restoredPending &&
+                    detector.saveState().originDetected) {
+
+                Station origin =
+                        route.get(detector.getOriginIndex());
+
+                sendEvent(
+                        "ORIGIN_DETECTED",
+                        origin,
+                        detector.getOriginIndex(),
+                        System.currentTimeMillis(),
+                        0,
+                        -1
+                );
+            }
+        }
 
         if (intent != null &&
                 ACTION_START_JOURNEY.equals(intent.getAction())) {
@@ -167,7 +233,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // DESTINATION AND DETECTOR
+    // DESTINATION
     // -------------------------------------------------
 
     private void configureDestination(int index) {
@@ -176,22 +242,26 @@ public class RouteLocationService extends Service
             return;
         }
 
+        if (journeyReady) {
+            return;
+        }
+
         destinationIndex = index;
-
-        SharedPreferences prefs =
-                getSharedPreferences(PREFS, MODE_PRIVATE);
-
-        prefs.edit()
-                .putInt("destination_index", index)
-                .apply();
 
         if (detector == null) {
             detector = new StationDetector(route);
         }
 
-        if (!journeyReady) {
+        if (detector.getDestinationIndex() != index) {
             detector.setDestination(index);
         }
+
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+                .edit()
+                .putInt("destination_index", index)
+                .apply();
+
+        savePendingDetectorState();
     }
 
     private int findStationIndex(String code) {
@@ -202,12 +272,190 @@ public class RouteLocationService extends Service
 
         for (int i = 0; i < route.size(); i++) {
 
-            if (route.get(i).getCode().equalsIgnoreCase(code)) {
+            if (route.get(i).getCode()
+                    .equalsIgnoreCase(code)) {
                 return i;
             }
         }
 
         return -1;
+    }
+
+    // -------------------------------------------------
+    // PENDING DETECTOR STATE
+    // -------------------------------------------------
+
+    /*
+     * This state is saved before a journey exists.
+     * It prevents losing origin detection when the app
+     * closes before the driver enters journey details.
+     */
+
+    private void savePendingDetectorState() {
+
+        if (detector == null || journeyReady) {
+            return;
+        }
+
+        StationDetector.State s = detector.saveState();
+
+        SharedPreferences.Editor e =
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .edit();
+
+        e.putInt(PENDING_PREFIX + "destination", s.destinationIndex);
+        e.putInt(PENDING_PREFIX + "origin", s.originIndex);
+        e.putInt(PENDING_PREFIX + "next", s.nextStationIndex);
+        e.putInt(PENDING_PREFIX + "direction", s.direction);
+
+        e.putBoolean(PENDING_PREFIX + "origin_detected",
+                s.originDetected);
+
+        e.putBoolean(PENDING_PREFIX + "origin_departed",
+                s.originDepartureConfirmed);
+
+        e.putBoolean(PENDING_PREFIX + "completed",
+                s.routeCompleted);
+
+        e.putInt(PENDING_PREFIX + "origin_readings",
+                s.originReadings);
+
+        e.putLong(PENDING_PREFIX + "origin_first",
+                s.originFirstTime);
+
+        e.putBoolean(PENDING_PREFIX + "inside_zone",
+                s.insideStationZone);
+
+        e.putBoolean(PENDING_PREFIX + "arrival_confirmed",
+                s.arrivalConfirmed);
+
+        e.putBoolean(PENDING_PREFIX + "passage_pending",
+                s.passagePending);
+
+        e.putLong(PENDING_PREFIX + "low_speed",
+                s.lowSpeedStartTime);
+
+        e.putLong(PENDING_PREFIX + "arrival_time",
+                s.arrivalTime);
+
+        e.putLong(PENDING_PREFIX + "moving",
+                s.movingStartTime);
+
+        e.putLong(PENDING_PREFIX + "last_sample",
+                s.lastSampleTime);
+
+        e.putInt(PENDING_PREFIX + "current_station",
+                s.currentStationIndex);
+
+        e.putBoolean(PENDING_PREFIX + "valid", true);
+
+        e.apply();
+    }
+
+    private boolean restorePendingDetectorState() {
+
+        SharedPreferences p =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        if (!p.getBoolean(PENDING_PREFIX + "valid", false)) {
+            return false;
+        }
+
+        StationDetector.State s =
+                new StationDetector.State();
+
+        s.destinationIndex =
+                p.getInt(PENDING_PREFIX + "destination", -1);
+
+        s.originIndex =
+                p.getInt(PENDING_PREFIX + "origin", -1);
+
+        s.nextStationIndex =
+                p.getInt(PENDING_PREFIX + "next", -1);
+
+        s.direction =
+                p.getInt(PENDING_PREFIX + "direction", 0);
+
+        s.originDetected =
+                p.getBoolean(PENDING_PREFIX + "origin_detected", false);
+
+        s.originDepartureConfirmed =
+                p.getBoolean(PENDING_PREFIX + "origin_departed", false);
+
+        s.routeCompleted =
+                p.getBoolean(PENDING_PREFIX + "completed", false);
+
+        s.originReadings =
+                p.getInt(PENDING_PREFIX + "origin_readings", 0);
+
+        s.originFirstTime =
+                p.getLong(PENDING_PREFIX + "origin_first", 0);
+
+        s.insideStationZone =
+                p.getBoolean(PENDING_PREFIX + "inside_zone", false);
+
+        s.arrivalConfirmed =
+                p.getBoolean(PENDING_PREFIX + "arrival_confirmed", false);
+
+        s.passagePending =
+                p.getBoolean(PENDING_PREFIX + "passage_pending", false);
+
+        s.lowSpeedStartTime =
+                p.getLong(PENDING_PREFIX + "low_speed", 0);
+
+        s.arrivalTime =
+                p.getLong(PENDING_PREFIX + "arrival_time", 0);
+
+        s.movingStartTime =
+                p.getLong(PENDING_PREFIX + "moving", 0);
+
+        s.lastSampleTime =
+                p.getLong(PENDING_PREFIX + "last_sample", 0);
+
+        s.currentStationIndex =
+                p.getInt(PENDING_PREFIX + "current_station", -1);
+
+        if (detector == null) {
+            detector = new StationDetector(route);
+        }
+
+        if (!detector.restoreState(s)) {
+            clearPendingDetectorState();
+            return false;
+        }
+
+        destinationIndex = s.destinationIndex;
+        originIndex = s.originIndex;
+
+        return true;
+    }
+
+    private void clearPendingDetectorState() {
+
+        SharedPreferences.Editor e =
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .edit();
+
+        e.remove(PENDING_PREFIX + "valid");
+        e.remove(PENDING_PREFIX + "destination");
+        e.remove(PENDING_PREFIX + "origin");
+        e.remove(PENDING_PREFIX + "next");
+        e.remove(PENDING_PREFIX + "direction");
+        e.remove(PENDING_PREFIX + "origin_detected");
+        e.remove(PENDING_PREFIX + "origin_departed");
+        e.remove(PENDING_PREFIX + "completed");
+        e.remove(PENDING_PREFIX + "origin_readings");
+        e.remove(PENDING_PREFIX + "origin_first");
+        e.remove(PENDING_PREFIX + "inside_zone");
+        e.remove(PENDING_PREFIX + "arrival_confirmed");
+        e.remove(PENDING_PREFIX + "passage_pending");
+        e.remove(PENDING_PREFIX + "low_speed");
+        e.remove(PENDING_PREFIX + "arrival_time");
+        e.remove(PENDING_PREFIX + "moving");
+        e.remove(PENDING_PREFIX + "last_sample");
+        e.remove(PENDING_PREFIX + "current_station");
+
+        e.apply();
     }
 
     // -------------------------------------------------
@@ -225,6 +473,7 @@ public class RouteLocationService extends Service
         try {
 
             if (!cursor.moveToFirst()) {
+
                 journeyId = -1;
                 journeyReady = false;
                 return;
@@ -238,11 +487,16 @@ public class RouteLocationService extends Service
             originIndex = findStationIndex(originCode);
             destinationIndex = findStationIndex(destinationCode);
 
-            if (destinationIndex < 0) {
+            if (originIndex < 0 ||
+                    destinationIndex < 0 ||
+                    originIndex == destinationIndex) {
+
                 journeyReady = false;
+
                 updateNotification(
-                        "Active journey has an invalid destination"
+                        "Active journey has invalid route details"
                 );
+
                 return;
             }
 
@@ -261,7 +515,10 @@ public class RouteLocationService extends Service
                 destinationIndex =
                         detector.getDestinationIndex();
 
-                originIndex = detector.getOriginIndex();
+                originIndex =
+                        detector.getOriginIndex();
+
+                clearPendingDetectorState();
 
                 updateNotification(
                         "Active journey restored - GPS recording"
@@ -271,13 +528,31 @@ public class RouteLocationService extends Service
             }
 
             /*
-             * Do not silently create another journey if the
-             * saved detector state is missing or invalid.
+             * If detector state is missing, reconstruct the
+             * last known route position from saved station events.
              */
+            if (reconstructDetectorStateFromHistory()) {
+
+                journeyReady = true;
+
+                database.saveDetectorState(
+                        journeyId,
+                        detector.saveState()
+                );
+
+                clearPendingDetectorState();
+
+                updateNotification(
+                        "Journey recovered from saved station history"
+                );
+
+                return;
+            }
+
             journeyReady = false;
 
             updateNotification(
-                    "Active journey found; detector state needs recovery"
+                    "Active journey found; recovery needs attention"
             );
 
         } finally {
@@ -285,8 +560,132 @@ public class RouteLocationService extends Service
         }
     }
 
+    private boolean reconstructDetectorStateFromHistory() {
+
+        Cursor events = null;
+
+        try {
+
+            events = database.getStationEvents(journeyId);
+
+            if (events == null) {
+                return false;
+            }
+
+            StationDetector.State s =
+                    new StationDetector.State();
+
+            s.destinationIndex = destinationIndex;
+            s.originIndex = originIndex;
+            s.direction = destinationIndex > originIndex ? 1 : -1;
+
+            s.originDetected = true;
+
+            boolean hasEvent = false;
+
+            long latestTime = -1;
+
+            String latestType = null;
+            int latestStationIndex = -1;
+            long latestArrivalTime = 0;
+            long latestDepartureTime = 0;
+
+            while (events.moveToNext()) {
+
+                String type = events.getString(1);
+                String code = events.getString(3);
+                long eventTime = events.getLong(4);
+                long departureTime = events.getLong(5);
+
+                int stationIndex = findStationIndex(code);
+
+                if (stationIndex < 0) {
+                    continue;
+                }
+
+                if (eventTime >= latestTime) {
+
+                    latestTime = eventTime;
+                    latestType = type;
+                    latestStationIndex = stationIndex;
+                    latestArrivalTime = eventTime;
+                    latestDepartureTime = departureTime;
+
+                    hasEvent = true;
+                }
+            }
+
+            if (!hasEvent) {
+                return false;
+            }
+
+            if ("STARTING STATION".equals(latestType)) {
+
+                s.originDepartureConfirmed = false;
+                s.nextStationIndex = originIndex;
+
+            } else if ("ORIGIN DEPARTURE".equals(latestType)) {
+
+                s.originDepartureConfirmed = true;
+                s.nextStationIndex =
+                        originIndex + s.direction;
+
+            } else if ("STOP ARRIVAL".equals(latestType)) {
+
+                s.originDepartureConfirmed = true;
+
+                if (latestDepartureTime > 0) {
+
+                    s.nextStationIndex =
+                            latestStationIndex + s.direction;
+
+                } else {
+
+                    s.nextStationIndex = latestStationIndex;
+                    s.insideStationZone = true;
+                    s.arrivalConfirmed = true;
+                    s.arrivalTime = latestArrivalTime;
+                    s.currentStationIndex = latestStationIndex;
+                }
+
+            } else if ("PASSAGE".equals(latestType)) {
+
+                s.originDepartureConfirmed = true;
+
+                s.nextStationIndex =
+                        latestStationIndex + s.direction;
+
+            } else {
+
+                return false;
+            }
+
+            if (s.nextStationIndex < 0 ||
+                    s.nextStationIndex >= route.size()) {
+
+                return false;
+            }
+
+            if (!detector.restoreState(s)) {
+                return false;
+            }
+
+            return true;
+
+        } catch (Exception e) {
+
+            return false;
+
+        } finally {
+
+            if (events != null) {
+                events.close();
+            }
+        }
+    }
+
     // -------------------------------------------------
-    // START JOURNEY AFTER USER ENTERS DETAILS
+    // START JOURNEY
     // -------------------------------------------------
 
     private void startJourneyFromIntent(Intent intent) {
@@ -295,7 +694,9 @@ public class RouteLocationService extends Service
             detector = new StationDetector(route);
         }
 
-        if (!detector.saveState().originDetected) {
+        StationDetector.State state = detector.saveState();
+
+        if (!state.originDetected) {
 
             sendEvent(
                     "JOURNEY_START_FAILED",
@@ -354,17 +755,67 @@ public class RouteLocationService extends Service
 
         long existingId = database.getActiveJourneyId();
 
-        journeyId = database.startJourney(
-                train,
-                so,
-                locomotive,
-                origin.getName(),
-                origin.getCode(),
-                destination.getName(),
-                destination.getCode(),
-                direction,
-                System.currentTimeMillis()
-        );
+        if (existingId > 0) {
+
+            Cursor active = database.getActiveJourney();
+
+            try {
+
+                if (!active.moveToFirst()) {
+                    return;
+                }
+
+                String savedTrain = cleanValue(active.getString(1));
+                String savedSo = cleanValue(active.getString(2));
+                String savedLoco = cleanValue(active.getString(3));
+
+                boolean sameJourney =
+                        savedTrain.equalsIgnoreCase(train) &&
+                        savedSo.equalsIgnoreCase(so) &&
+                        savedLoco.equalsIgnoreCase(locomotive) &&
+                        origin.getCode().equalsIgnoreCase(
+                                active.getString(5)) &&
+                        destination.getCode().equalsIgnoreCase(
+                                active.getString(7));
+
+                if (!sameJourney) {
+
+                    sendEvent(
+                            "JOURNEY_START_FAILED",
+                            null,
+                            -1,
+                            System.currentTimeMillis(),
+                            0,
+                            existingId
+                    );
+
+                    updateNotification(
+                            "Another journey is already active"
+                    );
+
+                    return;
+                }
+
+                journeyId = existingId;
+
+            } finally {
+                active.close();
+            }
+
+        } else {
+
+            journeyId = database.startJourney(
+                    train,
+                    so,
+                    locomotive,
+                    origin.getName(),
+                    origin.getCode(),
+                    destination.getName(),
+                    destination.getCode(),
+                    direction,
+                    System.currentTimeMillis()
+            );
+        }
 
         if (journeyId <= 0) {
             journeyReady = false;
@@ -373,10 +824,6 @@ public class RouteLocationService extends Service
 
         journeyReady = true;
 
-        /*
-         * Add the starting event only when this is a newly
-         * created journey. Never duplicate it on recovery.
-         */
         if (existingId <= 0) {
 
             long eventId = database.addStationEvent(
@@ -400,6 +847,8 @@ public class RouteLocationService extends Service
                 detector.saveState()
         );
 
+        clearPendingDetectorState();
+
         sendEvent(
                 "JOURNEY_STARTED",
                 origin,
@@ -416,33 +865,29 @@ public class RouteLocationService extends Service
 
     private String cleanValue(String value) {
 
-        if (value == null) {
-            return "";
-        }
-
-        return value.trim();
+        return value == null ? "" : value.trim();
     }
 
     // -------------------------------------------------
-    // GPS PERMISSION AND TRACKING
+    // FOREGROUND GPS SERVICE
     // -------------------------------------------------
 
     private void startForegroundTrackingNotification() {
 
-        Notification notification =
+        Notification n =
                 notification("Starting GPS tracking");
 
         if (Build.VERSION.SDK_INT >= 29) {
 
             startForeground(
                     NOTIFICATION_ID,
-                    notification,
+                    n,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             );
 
         } else {
 
-            startForeground(NOTIFICATION_ID, notification);
+            startForeground(NOTIFICATION_ID, n);
         }
     }
 
@@ -453,8 +898,7 @@ public class RouteLocationService extends Service
             return;
         }
 
-        if (checkSelfPermission(
-                android.Manifest.permission.ACCESS_FINE_LOCATION)
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
 
             tracking = false;
@@ -507,7 +951,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // GPS LOCATION PROCESSING
+    // LOCATION PROCESSING
     // -------------------------------------------------
 
     @Override
@@ -527,12 +971,7 @@ public class RouteLocationService extends Service
 
         long time = location.getTime();
 
-        /*
-         * Preserve the original location broadcast for
-         * MainActivity's live display.
-         */
-        Intent locationIntent =
-                new Intent(ACTION_LOCATION);
+        Intent locationIntent = new Intent(ACTION_LOCATION);
 
         locationIntent.setPackage(getPackageName());
 
@@ -558,6 +997,10 @@ public class RouteLocationService extends Service
         }
 
         if (detector == null) {
+            detector = new StationDetector(route);
+        }
+
+        if (detector.getDestinationIndex() < 0) {
 
             SharedPreferences prefs =
                     getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -568,7 +1011,10 @@ public class RouteLocationService extends Service
             if (savedDestination < 0 ||
                     savedDestination >= route.size()) {
 
-                updateNotification("Select destination in the app");
+                updateNotification(
+                        "Select destination in the app"
+                );
+
                 return;
             }
 
@@ -586,8 +1032,9 @@ public class RouteLocationService extends Service
         processDetectorResult(result, location, time);
 
         /*
-         * Save detector state after every valid reading
-         * once a journey exists. This supports service recovery.
+         * Persist every valid detector reading.
+         * Active journeys use the database.
+         * Pre-journey detection uses local preferences.
          */
         if (journeyReady && journeyId > 0) {
 
@@ -595,6 +1042,10 @@ public class RouteLocationService extends Service
                     journeyId,
                     detector.saveState()
             );
+
+        } else {
+
+            savePendingDetectorState();
         }
 
         updateNotification(
@@ -628,6 +1079,9 @@ public class RouteLocationService extends Service
             case ORIGIN_DETECTED:
 
                 originIndex = result.stationIndex;
+
+                // Save immediately, before asking for details.
+                savePendingDetectorState();
 
                 sendEvent(
                         "ORIGIN_DETECTED",
@@ -664,7 +1118,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // ARRIVAL RECORDING
+    // ARRIVAL
     // -------------------------------------------------
 
     private void recordArrival(
@@ -720,10 +1174,6 @@ public class RouteLocationService extends Service
                 journeyId
         );
 
-        /*
-         * Final destination completion is recorded only after
-         * the arrival event has been saved.
-         */
         if (result.stationIndex == destinationIndex) {
 
             database.finishJourney(
@@ -731,9 +1181,11 @@ public class RouteLocationService extends Service
                     result.arrivalTime
             );
 
+            long completedId = journeyId;
+
             journeyReady = false;
 
-            database.deleteDetectorState(journeyId);
+            database.deleteDetectorState(completedId);
 
             sendEvent(
                     "JOURNEY_COMPLETED",
@@ -741,15 +1193,25 @@ public class RouteLocationService extends Service
                     result.stationIndex,
                     result.arrivalTime,
                     result.arrivalTime,
-                    journeyId
+                    completedId
             );
 
             journeyId = -1;
+
+            /*
+             * Prepare the detector for a future journey.
+             * The selected destination is retained.
+             */
+            detector.resetDetection();
+
+            savePendingDetectorState();
+
+            originIndex = -1;
         }
     }
 
     // -------------------------------------------------
-    // PASSAGE RECORDING
+    // PASSAGE
     // -------------------------------------------------
 
     private void recordPassage(
@@ -768,15 +1230,17 @@ public class RouteLocationService extends Service
             return;
         }
 
-        long eventId = findExistingEvent(
+        /*
+         * Prevent duplicate passage records even when GPS
+         * timestamps differ slightly.
+         */
+        if (!hasRecentEvent(
                 "PASSAGE",
                 station.getCode(),
-                time
-        );
+                time,
+                120000L)) {
 
-        if (eventId <= 0) {
-
-            eventId = database.addStationEvent(
+            long eventId = database.addStationEvent(
                     journeyId,
                     "PASSAGE",
                     station.getName(),
@@ -785,23 +1249,24 @@ public class RouteLocationService extends Service
                     location.getLatitude(),
                     location.getLongitude()
             );
+
+            if (eventId <= 0) {
+                return;
+            }
         }
 
-        if (eventId > 0) {
-
-            sendEvent(
-                    "PASSAGE",
-                    station,
-                    result.stationIndex,
-                    time,
-                    0,
-                    journeyId
-            );
-        }
+        sendEvent(
+                "PASSAGE",
+                station,
+                result.stationIndex,
+                time,
+                0,
+                journeyId
+        );
     }
 
     // -------------------------------------------------
-    // DEPARTURE RECORDING
+    // DEPARTURE
     // -------------------------------------------------
 
     private void recordDeparture(
@@ -822,13 +1287,11 @@ public class RouteLocationService extends Service
 
         if (result.stationIndex == originIndex) {
 
-            long eventId = findExistingEvent(
+            if (!hasRecentEvent(
                     "ORIGIN DEPARTURE",
                     station.getCode(),
-                    time
-            );
-
-            if (eventId <= 0) {
+                    time,
+                    120000L)) {
 
                 database.addStationEvent(
                         journeyId,
@@ -851,6 +1314,11 @@ public class RouteLocationService extends Service
             );
         }
 
+        database.saveDetectorState(
+                journeyId,
+                detector.saveState()
+        );
+
         sendEvent(
                 "DEPARTURE_CONFIRMED",
                 station,
@@ -862,7 +1330,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // DUPLICATE EVENT CHECK
+    // DUPLICATE CHECKS
     // -------------------------------------------------
 
     private long findExistingEvent(
@@ -911,6 +1379,50 @@ public class RouteLocationService extends Service
         return -1;
     }
 
+    private boolean hasRecentEvent(
+            String eventType,
+            String stationCode,
+            long eventTime,
+            long windowMs
+    ) {
+
+        if (journeyId <= 0) {
+            return false;
+        }
+
+        Cursor cursor = null;
+
+        try {
+
+            cursor = database.getReadableDatabase().rawQuery(
+                    "SELECT id FROM station_events " +
+                    "WHERE journey_id=? " +
+                    "AND event_type=? " +
+                    "AND station_code=? " +
+                    "AND ABS(event_time-?)<=? LIMIT 1",
+                    new String[]{
+                            String.valueOf(journeyId),
+                            eventType,
+                            stationCode,
+                            String.valueOf(eventTime),
+                            String.valueOf(windowMs)
+                    }
+            );
+
+            return cursor.moveToFirst();
+
+        } catch (Exception ignored) {
+
+            return false;
+
+        } finally {
+
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+    }
+
     // -------------------------------------------------
     // PRIVATE STOP REASON
     // -------------------------------------------------
@@ -945,7 +1457,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // EVENT BROADCAST TO MAINACTIVITY
+    // EVENT BROADCAST
     // -------------------------------------------------
 
     private void sendEvent(
@@ -1109,7 +1621,7 @@ public class RouteLocationService extends Service
     }
 
     // -------------------------------------------------
-    // SERVICE SHUTDOWN
+    // SHUTDOWN
     // -------------------------------------------------
 
     @Override
