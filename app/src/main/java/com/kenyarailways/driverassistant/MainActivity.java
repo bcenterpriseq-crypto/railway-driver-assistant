@@ -38,6 +38,7 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "driver_assistant_new";
     private static final String SPEED_LIMIT_KEY = "speed_limit_kmh";
+    private static final String TRACKING_ENABLED_KEY = "tracking_enabled";
 
     private JourneyDatabaseHelper database;
     private SharedPreferences prefs;
@@ -169,19 +170,23 @@ public class MainActivity extends Activity {
 
                 case "ORIGIN_DETECTED":
 
-                    originIndex = stationIndex;
-                    currentStationIndex = stationIndex;
+                    if (stationIndex >= 0 &&
+                            stationIndex < route.size()) {
 
-                    updateDirection();
+                        originIndex = stationIndex;
+                        currentStationIndex = stationIndex;
 
-                    stationText.setText(
-                            "Starting station: " + station +
-                                    " (" + code + ")");
+                        updateDirection();
 
-                    statusText.setText(
-                            "Starting station detected. Enter journey details.");
+                        stationText.setText(
+                                "Starting station: " + station +
+                                        " (" + code + ")");
 
-                    showJourneyDetailsDialog();
+                        statusText.setText(
+                                "Starting station detected. Enter journey details.");
+
+                        showJourneyDetailsDialog();
+                    }
                     break;
 
                 case "JOURNEY_STARTED":
@@ -190,6 +195,11 @@ public class MainActivity extends Activity {
                             RouteLocationService.EXTRA_JOURNEY_ID, -1);
 
                     gpsActive = true;
+
+                    prefs.edit()
+                            .putBoolean(TRACKING_ENABLED_KEY, true)
+                            .apply();
+
                     gpsButton.setText("STOP GPS TRACKING");
 
                     statusText.setText("Journey recording active");
@@ -205,11 +215,11 @@ public class MainActivity extends Activity {
                 case "JOURNEY_START_FAILED":
 
                     statusText.setText(
-                            "Journey start failed. Check origin and destination.");
+                            "Journey start failed. Check journey details and active journey.");
 
                     Toast.makeText(
                             MainActivity.this,
-                            "Journey could not start",
+                            "Journey could not start. Check whether another journey is active.",
                             Toast.LENGTH_LONG
                     ).show();
                     break;
@@ -281,13 +291,14 @@ public class MainActivity extends Activity {
                     statusText.setText(
                             "Journey completed and saved locally");
 
-                    // Load the completed journey BEFORE clearing its ID.
                     if (completedId > 0) {
                         loadJourneyStatus(completedId, "COMPLETED");
                     }
 
                     journeyId = -1;
                     gpsActive = true;
+
+                    gpsButton.setText("STOP GPS TRACKING");
 
                     Toast.makeText(
                             MainActivity.this,
@@ -605,8 +616,6 @@ public class MainActivity extends Activity {
 
         } else if (requestCode == NOTIFICATION_PERMISSION) {
 
-            // Notification permission denial does not itself
-            // prevent a location foreground service from running.
             startGpsService();
         }
     }
@@ -634,6 +643,11 @@ public class MainActivity extends Activity {
             }
 
             gpsActive = true;
+
+            prefs.edit()
+                    .putBoolean(TRACKING_ENABLED_KEY, true)
+                    .apply();
+
             gpsButton.setText("STOP GPS TRACKING");
 
             statusText.setText(
@@ -642,6 +656,11 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
 
             gpsActive = false;
+
+            prefs.edit()
+                    .putBoolean(TRACKING_ENABLED_KEY, false)
+                    .apply();
+
             gpsButton.setText("START GPS TRACKING");
 
             statusText.setText("Could not start GPS tracking");
@@ -654,16 +673,90 @@ public class MainActivity extends Activity {
         }
     }
 
+    /*
+     * Called when the Activity becomes visible again.
+     * It asks the service to restore its saved state only
+     * when tracking was previously enabled.
+     */
+    private void requestServiceRecovery() {
+
+        boolean shouldTrack = prefs.getBoolean(
+                TRACKING_ENABLED_KEY,
+                journeyId > 0
+        );
+
+        if (!shouldTrack) {
+            gpsActive = false;
+            gpsButton.setText("START GPS TRACKING");
+            return;
+        }
+
+        if (checkSelfPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+
+            gpsActive = false;
+            gpsButton.setText("START GPS TRACKING");
+
+            statusText.setText(
+                    "Location permission required to resume tracking");
+
+            return;
+        }
+
+        Intent service = new Intent(
+                this,
+                RouteLocationService.class);
+
+        try {
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(service);
+            } else {
+                startService(service);
+            }
+
+            gpsActive = true;
+            gpsButton.setText("STOP GPS TRACKING");
+
+            if (journeyId > 0) {
+                statusText.setText(
+                        "Restoring active journey and GPS tracking...");
+            } else {
+                statusText.setText(
+                        "Restoring GPS tracking and station detection...");
+            }
+
+        } catch (Exception e) {
+
+            gpsActive = false;
+            gpsButton.setText("START GPS TRACKING");
+
+            statusText.setText(
+                    "Could not restore GPS tracking");
+
+            Toast.makeText(
+                    this,
+                    "GPS recovery failed: " + e.getMessage(),
+                    Toast.LENGTH_LONG
+            ).show();
+        }
+    }
+
     private void stopGpsTracking() {
 
-        // Stop the existing service directly.
-        // Do not start a new foreground service just to stop it.
-        stopService(new Intent(this, RouteLocationService.class));
+        stopService(new Intent(
+                this,
+                RouteLocationService.class));
 
         gpsActive = false;
+
+        prefs.edit()
+                .putBoolean(TRACKING_ENABLED_KEY, false)
+                .apply();
+
         gpsButton.setText("START GPS TRACKING");
 
-        // The database journey remains ACTIVE for recovery.
         statusText.setText(
                 journeyId > 0
                         ? "GPS stopped. Unfinished journey remains saved."
@@ -712,6 +805,13 @@ public class MainActivity extends Activity {
         receiverRegistered = true;
 
         restoreActiveJourneyDisplay();
+
+        /*
+         * Register receivers first, then request recovery.
+         * This allows the Activity to receive the service's
+         * recovered ORIGIN_DETECTED event.
+         */
+        requestServiceRecovery();
     }
 
     @Override
@@ -827,9 +927,6 @@ public class MainActivity extends Activity {
                         start.putExtra(
                                 RouteLocationService.EXTRA_LOCOMOTIVE,
                                 loco);
-
-                        // Do not send destination again here.
-                        // The detector already has the selected destination.
 
                         try {
 
@@ -989,8 +1086,6 @@ public class MainActivity extends Activity {
 
         try {
 
-            // The service is already running as a foreground
-            // location service during a journey.
             startService(save);
 
         } catch (Exception e) {
@@ -1043,7 +1138,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Capture the message before clearing the pending field.
         final String messageToShare = pendingControlMessage;
 
         controlText.setText(messageToShare);
@@ -1246,11 +1340,8 @@ public class MainActivity extends Activity {
         int nextIndex;
 
         if (currentStationIndex < 0) {
-
             nextIndex = originIndex;
-
         } else {
-
             nextIndex = currentStationIndex + direction;
         }
 
@@ -1367,6 +1458,8 @@ public class MainActivity extends Activity {
                         Math.sin(dLon / 2) *
                         Math.sin(dLon / 2);
 
+        a = Math.max(0.0, Math.min(1.0, a));
+
         double c = 2 * Math.atan2(
                 Math.sqrt(a),
                 Math.sqrt(1 - a));
@@ -1421,11 +1514,6 @@ public class MainActivity extends Activity {
                     "Started: " + formatTime(cursor.getLong(9)));
 
             loadJourneyStatus();
-
-            gpsButton.setText(
-                    gpsActive
-                            ? "STOP GPS TRACKING"
-                            : "START GPS TRACKING");
 
         } finally {
 
